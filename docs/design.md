@@ -163,6 +163,19 @@ struct then_op {
 
 线程池上的 `bulk` 不在此列：作业描述符就在 op state 里，见阶段 4。
 
+### 擦除查询的借用期限
+
+`any_sender<AnyReceiver, SenderQueries>` 构造时检查具体 sender 的属性查询 `SenderQueries`，`connect` 时才检查 `AnyReceiver` 列出的查询能否由具体接收者回答。不满足要求的重载不参与匹配，可分别用 `std::is_constructible_v` 和 `lexec::is_sender_to_v` 检查。
+
+两侧都看原对象的 `get_env()` 返回类型，不看擦除后按值返回的代理。每次查询重新取得环境，以 `const` 左值调用 `Q{}(env)`，不缓存环境。查询及其结果到声明类型的隐式转换（包括复制）都必须不抛异常。小型且构造不抛异常的调度器可以按值转换成 `any_scheduler`。按值返回的视图、指针或 `reference_wrapper` 不拥有目标，仍须由提供者保证目标存活。
+
+声明 `T const &` 或 `T &` 时，`get_env()` 必须返回稳定左值，`Q{}(env)` 也必须返回能直接绑定的左值。允许增加 `const` 或绑定到可访问的基类子对象；不接受值转引用、`short const &` 转 `int const &`、用户定义转换或右值引用。即使临时视图实际指向长期存活的对象，也保守拒绝。类型检查不能证明用户返回的引用有效；提供者仍须保证环境和所借对象活到最后一次使用，不能假定移动或消费 sender 后借用仍有效。
+
+例如 `get_env()` 按值返回 `prop{Q{}, value}` 时，临时环境在 vtable 查询函数返回时就已销毁，`prop::query` 返回的成员引用不能传出。`write_env` 生成的组合环境也是值。迁移有两种方式：
+
+- 只需要值时，改用 `queries<T(Q) noexcept>`；若直接擦除 `read_env(Q{})`，相应地把完成签名改为 `set_value_t(T)`。
+- 需要保留对象身份时，把环境存为接收者或 sender 的成员，改为 `Env const &get_env() const noexcept { return env; }`，并让 `Q` 直接返回稳定对象的左值引用。
+
 ## 放弃的方案
 
 - **`tag_invoke` 定制**：C++26 已改为成员函数（P2855）。`tag_invoke` 依赖 ADL 大重载集，在没有 concepts 的 C++17 下编译更慢、报错更难读，也会让迁移到 std 变难。
@@ -308,7 +321,7 @@ lexec/
     - `associate` 的关联在 `connect` 时转交给操作，操作销毁后才解除。移动 `associate` 的返回值时，若内部 sender 的移动构造抛出异常，原对象仍负责先析构内部 sender、再解除关联，不保证载荷的值不变；
     - `spawn` / `spawn_future` 用环境、sender 环境或 `std::allocator` 中的分配器分配状态，释放内存之后才解除关联。`spawn_future` 用同一组原子标志决定投递和回收。通常由消费与完成的后到者投递结果并回收。若已有一方负责投递，停止回调直接返回；否则「取消中」位保住状态，转发停止期间的完成和消费只发布结果和接收者。转发返回时，若消费者已登记，取消方接手：有结果（包括本次请求同步产生的值或错误）就投递后回收，否则只投递停止，留给任务完成方回收。若尚未登记，消费时先查结果再查停止。未消费就放弃时只请求停止，由放弃与完成的后到者回收；
   - `any_sender_of`（`lexec/any_sender_of.hpp`，不在 `execution.hpp` 里），形状与 stdexec 的新接口相同：`any_receiver<Sigs, queries<R(Q) noexcept...>>` 描述擦除后的接收者，`any_sender<AnyReceiver, SenderQueries>` 是擦除后的 sender，`any_scheduler<AnySender, SchedulerQueries>` 是擦除后的调度器，`any_sender_of<Sigs...>` 是只有完成签名的简写：
-    - `any_sender` 不可复制，移动不抛异常。转换构造先排除自身类型，再判断源类型是否为 sender，最后检查它在擦除环境中的实际完成签名是否都已声明。这样首次 `connect` 时，domain 查询移动构造的 `noexcept` 就不会递归触发同一查询；
+    - `any_sender` 不可复制，移动不抛异常。转换构造先排除自身类型，再判断源类型是否为 sender，最后依次检查它在擦除环境中的实际完成签名是否都已声明、属性是否满足[擦除查询的借用期限](#擦除查询的借用期限)。这样首次 `connect` 时，domain 查询移动构造的 `noexcept` 就不会递归触发同一查询；
     - 擦除后的接收者是一个指针加一张静态 vtable，环境只回答列出的查询和 `get_stop_token`（`inplace_stop_token`）；接收者的 token 是 `inplace_stop_token` 时直接传递，不可停止时给空 token，否则由操作里的 stop source 转发；
     - 不超过 4 个指针、nothrow 可移动的 sender 内联存放，否则放在堆上；connect 总要分配一次，因为操作的类型只有被擦除的 sender 知道；
     - `any_scheduler` 同样内联存放调度器，`schedule()` 的 sender 在属性里报告这个 `any_scheduler` 为完成调度器；两个 `any_scheduler` 相等，当且仅当所持调度器类型相同且相等；

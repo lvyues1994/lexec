@@ -47,11 +47,49 @@ struct query_signature {
     static_assert(dependent_false<Sig>, "lexec: a type-erased query must be spelled R(Query) noexcept");
 };
 
+template <class Query, class Arg>
+using nothrow_query_call_t = std::enable_if_t<noexcept(Query{}(std::declval<Arg>()))>;
+
 template <class R, class Query>
 struct query_signature<R(Query) noexcept> {
     using result = R;
     using query = Query;
+
+    // Env is the original expression type, before the vtable binds its const view.
+    template <class Env>
+    static constexpr bool accepts() noexcept {
+        using arg = std::add_lvalue_reference_t<std::remove_reference_t<Env> const>;
+        if constexpr (std::is_rvalue_reference_v<R> or
+                      (std::is_lvalue_reference_v<R> and not std::is_lvalue_reference_v<Env>)) {
+            return false;
+        } else if constexpr (not is_detected_v<nothrow_query_call_t, Query, arg>) {
+            return false;
+        } else if constexpr (std::is_lvalue_reference_v<R>) {
+            // Converting pointers admits qualification and base adjustments, but
+            // not conversions that would bind a reference to a temporary.
+            using actual = call_result_t<Query, arg>;
+            return std::is_lvalue_reference_v<actual> and
+                   std::is_convertible_v<std::remove_reference_t<actual> *, std::remove_reference_t<R> *>;
+        } else if constexpr (std::is_void_v<R>) {
+            // Unlike INVOKE<void>, a void return statement cannot discard a value.
+            return std::is_void_v<call_result_t<Query, arg>>;
+        } else {
+            // Include the implicit conversion performed by the return statement.
+            return std::is_nothrow_invocable_r_v<R, Query, arg>;
+        }
+    }
 };
+
+// Let conjunction stop before instantiating a later query on an unsuitable source.
+template <class Source, class Sig>
+struct safe_erased_query : std::bool_constant<query_signature<Sig>::template accepts<env_of_t<Source const &>>()> {};
+
+template <class Source, class Queries>
+inline constexpr bool has_nothrow_queries_with_stable_refs_v = false;
+
+template <class Source, class... Sigs>
+inline constexpr bool has_nothrow_queries_with_stable_refs_v<Source, queries<Sigs...>> =
+    std::conjunction_v<safe_erased_query<Source, Sigs>...>;
 
 template <class Query, class... Sigs>
 struct find_query_signature {};
@@ -83,8 +121,11 @@ struct query_entry {
     template <class Target>
     static typename query_signature<Sig>::result call(void const *const target) noexcept {
         using query = typename query_signature<Sig>::query;
-        auto const &env = static_cast<Target const *>(target)->environment();
-        static_assert(noexcept(query{}(env)), "lexec: a type-erased query must be answered without throwing");
+        auto const &source = *static_cast<Target const *>(target);
+        static_assert(query_signature<Sig>::template accepts<decltype(source.environment())>(),
+                      "lexec: an erased query and its result conversion must be noexcept; references must "
+                      "bind directly to an lvalue from an lvalue environment");
+        auto const &env = source.environment();
         return query{}(env);
     }
 };
@@ -157,14 +198,10 @@ struct receiver_ref<completion_signatures<Sigs...>, Queries> {
     void *target;
 };
 
-// Whether every completion of Sndr, in the erased environment, is one of Sigs.
-template <class Sndr, class Sigs, class Queries, class = void>
-inline constexpr bool erasable_sender_v = false;
-
+// A nested erased sender can accept the signatures but reject this receiver's
+// by-value environment. Check the actual connection too.
 template <class Sndr, class Sigs, class Queries>
-inline constexpr bool erasable_sender_v<
-    Sndr, Sigs, Queries, std::void_t<completion_signatures_of_t<Sndr, erased_env<Sigs, Queries>>>> =
-    is_receiver_of_v<receiver_ref<Sigs, Queries>, completion_signatures_of_t<Sndr, erased_env<Sigs, Queries>>>;
+inline constexpr bool erasable_sender_v = is_sender_to_v<Sndr, receiver_ref<Sigs, Queries>>;
 
 // ---- the erased operation ----
 
@@ -266,7 +303,8 @@ struct erased_storage {
     }
 
     template <class T, class... Args>
-    static void construct(erased_storage &storage, Args &&...args) {
+    static void construct(erased_storage &storage, Args &&...args) noexcept(
+        stored_inline_v<T> and std::is_nothrow_constructible_v<T, Args...>) {
         if constexpr (stored_inline_v<T>) {
             ::new (static_cast<void *>(storage.buffer)) T(static_cast<Args &&>(args)...);
         } else {
@@ -407,12 +445,13 @@ public:
     using sender_concept = sender_t;
     using completion_signatures = sigs;
 
-    // Exclude self before instantiating either trait: computing erased completions
+    // Exclude self before instantiating any traits: computing erased completions
     // can ask the domain whether this same move construction is noexcept.
     template <class Sndr, class S = detail::remove_cvref_t<Sndr>,
               std::enable_if_t<not std::is_same_v<S, any_sender>, int> = 0,
               std::enable_if_t<is_sender_v<S>, int> = 0,
-              std::enable_if_t<detail::erasable_sender_v<S, sigs, receiver_queries>, int> = 0>
+              std::enable_if_t<detail::erasable_sender_v<S, sigs, receiver_queries>, int> = 0,
+              std::enable_if_t<detail::has_nothrow_queries_with_stable_refs_v<S, SenderQueries>, int> = 0>
     any_sender(Sndr &&sndr) : table(&detail::sender_vtable_for<sigs, receiver_queries, SenderQueries, S>::value) {
         detail::erased_storage::construct<S>(storage, static_cast<Sndr &&>(sndr));
     }
@@ -436,10 +475,10 @@ public:
 
     ~any_sender() { reset(); }
 
-    // Connecting consumes the erased sender.
-    template <class Rcvr>
+    // Connecting consumes the sender. Match completions before probing receiver queries.
+    template <class Rcvr, std::enable_if_t<is_receiver_of_v<Rcvr, sigs>, int> = 0,
+              std::enable_if_t<detail::has_nothrow_queries_with_stable_refs_v<Rcvr, receiver_queries>, int> = 0>
     detail::any_operation<sigs, receiver_queries, Rcvr> connect(Rcvr rcvr) && {
-        static_assert(is_receiver_of_v<Rcvr, sigs>, "lexec::any_sender: the receiver does not accept every completion");
         return {table, storage, static_cast<Rcvr &&>(rcvr)};
     }
 
@@ -528,7 +567,9 @@ public:
     template <class Sch, class S = detail::remove_cvref_t<Sch>,
               std::enable_if_t<not std::is_same_v<S, any_scheduler>, int> = 0,
               std::enable_if_t<is_scheduler_v<S>, int> = 0>
-    any_scheduler(Sch &&sch) : table(&detail::scheduler_vtable_for<AnySender, S>::value) {
+    any_scheduler(Sch &&sch) noexcept(
+        noexcept(detail::erased_storage::construct<S>(std::declval<detail::erased_storage &>(), static_cast<Sch &&>(sch))))
+        : table(&detail::scheduler_vtable_for<AnySender, S>::value) {
         detail::erased_storage::construct<S>(storage, static_cast<Sch &&>(sch));
     }
 

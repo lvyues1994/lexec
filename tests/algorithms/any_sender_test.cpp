@@ -37,6 +37,66 @@ inline constexpr answer_t answer{};
 
 using answering_receiver = lexec::any_receiver<completion_signatures<set_value_t(int)>, lexec::queries<int(answer_t) noexcept>>;
 
+using reference_reader = lexec::any_sender<lexec::any_receiver<completion_signatures<set_value_t(int const &)>,
+                                                              lexec::queries<int const &(answer_t) noexcept>>>;
+
+template <class R>
+using query_sender = lexec::any_sender<lexec::any_receiver<completion_signatures<set_value_t()>>,
+                                       lexec::queries<R(answer_t) noexcept>>;
+
+template <class Env>
+struct observing_receiver {
+    using receiver_concept = lexec::receiver_t;
+    Env get_env() const noexcept { return static_cast<Env>(env); }
+    void set_value(int const &value) && noexcept { observed = &value; }
+
+    Env env;
+    int const *&observed;
+};
+
+template <class Env>
+struct attributed_sender : decltype(lexec::just()) {
+    Env get_env() const noexcept { return static_cast<Env>(env); }
+    Env env;
+};
+
+template <class Result>
+struct answer_env {
+    Result query(answer_t) const noexcept;
+};
+
+template <class Env>
+inline constexpr bool rejects_reference_v =
+    not lexec::is_sender_to_v<reference_reader, observing_receiver<Env>> and
+    not std::is_constructible_v<query_sender<int const &>, attributed_sender<Env>>;
+
+static_assert(rejects_reference_v<lexec::prop<answer_t, int>>); // temporary containing the member
+static_assert(rejects_reference_v<lexec::prop<answer_t, int> &&>);
+static_assert(rejects_reference_v<answer_env<int> const &>);
+static_assert(rejects_reference_v<lexec::prop<answer_t, short> const &>); // converts through a temporary int
+static_assert(rejects_reference_v<answer_env<int &&> const &>);
+static_assert(rejects_reference_v<lexec::env<> const &>);
+static_assert(not std::is_constructible_v<query_sender<int &&>, attributed_sender<answer_env<int &&> const &>>);
+
+// The intermediate erased receiver returns a proxy by value.
+using nested_reader = lexec::any_sender<lexec::any_receiver<completion_signatures<set_value_t(int const &), set_stopped_t()>,
+                                                           lexec::queries<int const &(answer_t) noexcept>>>;
+static_assert(not std::is_constructible_v<nested_reader, reference_reader>);
+
+struct throwing_copy {
+    throwing_copy(throwing_copy const &) noexcept(false);
+};
+
+static_assert(not std::is_constructible_v<query_sender<throwing_copy>,
+                                          attributed_sender<answer_env<throwing_copy const &> const &>>);
+
+struct throwing_conversion {
+    operator int() const noexcept(false);
+};
+
+static_assert(not lexec::is_sender_to_v<lexec::any_sender<answering_receiver>,
+                                         observing_receiver<answer_env<throwing_conversion>>>);
+
 struct add_one {
     int operator()(int const v) const noexcept { return v + 1; }
 };
@@ -120,6 +180,52 @@ TEST_CASE("an erased receiver's queries reach the erased sender") {
     lexec::any_sender<answering_receiver> reader = lexec::read_env(answer);
     auto const result = lexec::sync_wait(lexec::write_env(std::move(reader), lexec::prop{answer, 42}));
     CHECK(std::get<0>(*result) == 42);
+}
+
+TEST_CASE("an erased value query can return a small scheduler by value") {
+    using scheduler = lexec::any_scheduler<void_sender>;
+    using receiver = lexec::any_receiver<completion_signatures<set_value_t(scheduler)>,
+                                         lexec::queries<scheduler(lexec::get_scheduler_t) noexcept>>;
+    lexec::any_sender<receiver> reader = lexec::read_env(lexec::get_scheduler);
+    auto pool = lexec::static_thread_pool{1};
+    auto const result = lexec::sync_wait(lexec::starts_on(pool.get_scheduler(), std::move(reader)));
+    REQUIRE(result.has_value());
+    CHECK(std::get<0>(*result) == scheduler{pool.get_scheduler()});
+}
+
+TEST_CASE("read_env through an erased receiver preserves the borrowed member's identity") {
+    auto const env = lexec::prop{answer, 42};
+    int const *observed = nullptr;
+    reference_reader reader = lexec::read_env(answer);
+    auto op = lexec::connect(std::move(reader), observing_receiver<decltype(env) &>{env, observed});
+    lexec::start(op);
+    CHECK(observed == &env.value);
+}
+
+TEST_CASE("erased sender attributes allow a direct reference to a base subobject") {
+    struct base {};
+    struct derived : base {};
+    auto const env = lexec::prop{answer, derived{}};
+    query_sender<base const &> sender = attributed_sender<decltype(env) &>{{}, env};
+    CHECK(&answer(lexec::get_env(sender)) == &env.value);
+}
+
+TEST_CASE("an erased value query converts while the temporary attributes are alive and does not cache them") {
+    struct counted {
+        explicit counted(int &alive_) noexcept : alive(alive_) { ++alive; }
+        counted(counted const &other) noexcept : counted(other.alive) {}
+        ~counted() { --alive; }
+        operator int() const noexcept { return alive; }
+        int &alive;
+    };
+
+    auto alive = 0;
+    using property = lexec::prop<answer_t, counted>;
+    query_sender<int> sender = attributed_sender<property>{{}, {answer, counted{alive}}};
+    auto const attrs = lexec::get_env(sender);
+    REQUIRE(alive == 1);
+    CHECK(answer(attrs) == 2); // the stored property and the temporary returned by get_env
+    CHECK(alive == 1);
 }
 
 TEST_CASE("the erased sender sees the receiver's stop requests") {
