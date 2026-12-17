@@ -296,7 +296,7 @@ lexec/
 
 - 内容：
   - `simple_counting_scope` / `counting_scope`、`spawn` / `spawn_future` / `associate`，按 C++26 最终草案（`scope_association` / `scope_token`）实现：
-    - 作用域把状态与计数放在一个原子字里，关联与解除关联都是一次原子更新；最后一次解除关联在同一次更新里把正在 join 的作用域变为 joined，其间不会插入新的关联；登记 join 与完成 join 另外持有一把互斥锁；
+    - 作用域把状态与计数放在一个原子字里。正在 join 时，最后一次解除关联先取登记 join 的锁，再用 CAS 核对状态和计数、同时提交归零与 joined，并在锁内摘下所有等待者。解锁后只遍历局部链表，不再访问作用域：另一个 join 此时就可以完成并销毁它。其他解除关联仍不取锁；
     - `join()` 异步完成时经接收者的 `get_start_scheduler` 调度；为此新增该查询，`sync_wait` 的环境与 SCHED-ENV 都回答它；
     - `counting_scope` 的 token 以 `stop-when` 包装 sender，实现为操作里的一个 `inplace_stop_source`，作用域的 token 与接收者的 token 都向它请求停止；
     - `associate` 的关联在 `connect` 时转交给操作，操作销毁后才解除。移动 `associate` 的返回值时，若内部 sender 的移动构造抛出异常，原对象仍负责先析构内部 sender、再解除关联，不保证载荷的值不变；

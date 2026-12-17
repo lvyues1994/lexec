@@ -116,6 +116,47 @@ TEST_CASE("a closed scope accepts no associations and still joins") {
     CHECK(lexec::sync_wait(scope.join()).has_value());
 }
 
+TEST_CASE("a second join can release the scope before the last disassociation returns") {
+    auto const check = [](auto scope) {
+        auto held = scope->get_token().try_associate();
+        auto log = lexec_test::completion_log{};
+        auto first = lexec::connect(scope->join(), lexec_test::checked_receiver<set_value_t()>{&log});
+        lexec::start(first);
+
+        auto worker = std::thread{[assoc = std::move(held)]() mutable { assoc = {}; }};
+        auto const result = lexec::sync_wait(scope->join());
+        scope.reset();
+        // Keep the first operation (not the scope) alive until its callback finishes.
+        worker.join();
+        CHECK(result.has_value());
+        CHECK(log.value_count == 1);
+    };
+    for (auto i = 0; i < 100; ++i) {
+        check(std::make_unique<lexec::simple_counting_scope>());
+        check(std::make_unique<lexec::counting_scope>());
+    }
+}
+
+TEST_CASE("join notifications may join again and release a closed scope") {
+    auto scope = std::make_unique<lexec::simple_counting_scope>();
+    auto held = scope->get_token().try_associate();
+    auto log = lexec_test::completion_log{};
+    using receiver = lexec_test::checked_receiver<set_value_t()>;
+    auto first = lexec::connect(scope->join(), receiver{&log});
+    auto second = lexec::connect(scope->join() | lexec::then([&]() noexcept {
+                                     auto nested = lexec::connect(scope->join(), receiver{&log});
+                                     lexec::start(nested);
+                                     scope.reset();
+                                 }),
+                                 receiver{&log});
+    lexec::start(first);
+    lexec::start(second);
+    scope->close();
+    held = {};
+    CHECK_FALSE(scope);
+    CHECK(log.value_count == 3);
+}
+
 TEST_CASE("join completes on the waiting thread's start scheduler") {
     auto pool = lexec::static_thread_pool{2};
     auto scope = lexec::counting_scope{};

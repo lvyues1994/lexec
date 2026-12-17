@@ -163,10 +163,22 @@ protected:
             auto const state = state_of(current);
             auto const count = count_of(current) - 1;
             auto const finishing = count == 0 and (state == open_and_joining or state == closed_and_joining);
-            if (word.compare_exchange_weak(current, make(count, finishing ? joined : state), std::memory_order_acq_rel)) {
-                if (finishing) {
-                    complete_joins();
+            if (finishing) {
+                join_waiter *list;
+                {
+                    // A second join must not observe zero and release the scope
+                    // before we have detached the waiters. The CAS revalidates
+                    // both the count and the state after acquiring the lock.
+                    auto const lock = std::lock_guard<std::mutex>{mutex};
+                    if (not word.compare_exchange_strong(current, make(0, joined), std::memory_order_acq_rel)) {
+                        continue;
+                    }
+                    list = std::exchange(waiters, nullptr);
                 }
+                complete_joins(list);
+                return;
+            }
+            if (word.compare_exchange_weak(current, make(count, state), std::memory_order_acq_rel)) {
                 return;
             }
         }
@@ -206,13 +218,8 @@ private:
         return make(count_of(w), state);
     }
 
-    // Completing a join may destroy the scope, so the waiters are taken first.
-    void complete_joins() noexcept {
-        join_waiter *list = nullptr;
-        {
-            auto const lock = std::lock_guard<std::mutex>{mutex};
-            list = std::exchange(waiters, nullptr);
-        }
+    // Once the lock is released even the first notification may destroy the scope.
+    static void complete_joins(join_waiter *list) noexcept {
         while (list != nullptr) {
             auto *const next = list->next;
             list->complete(list);
