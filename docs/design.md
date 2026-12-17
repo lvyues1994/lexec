@@ -102,6 +102,14 @@ struct my_sender {
 
 `sync_wait` 和 `sync_wait_with_variant` 在 `set_error` 中共用 `detail::as_exception_ptr`：`exception_ptr` 原样传递，`error_code` 转成 `system_error`，其他错误用 `make_exception_ptr` 包装。`make_exception_ptr` 本身是 `noexcept`，但调用前构造 `system_error`（包括调用错误类别的 `message`）或复制、移动实参都可能抛出。只在转换时捕获异常，失败时返回 `std::current_exception()`。接收者保存结果后再调用一次 `loop.finish()`，由等待线程重抛。关闭异常时不编译这个转换，收到错误仍调用 `std::terminate()`。
 
+### 停止转发与析构
+
+`when_all` / `when_any`、`stop_when` 和需要转换 token 的 `any_sender_of` 在完成接收者之前注销转发回调。析构时，`basic_operation` 的 `inner_ops` 先于基类中的 state、`stop_when` 的 `child` 先于 `source`、擦除操作的 `inner` 先于 `stop` 销毁。因此子回调注销期间 source 仍在，但接收者可以让另一线程立即析构 op，不必等 `request_stop()` 返回。
+
+- **回调的寿命**：锁外执行。通知线程注销正在执行的回调（包括嵌套调用的外层回调）时标记该次调用的栈变量，返回后不再碰回调；异线程注销则先解锁，再 acquire 等待 `callback_completed` 的 release。发布完成后不能靠这个回调继续访问 source。
+- **source 的寿命**：停止后不再入链。锁内摘下末项时，解锁就是通知方对 source 的最后一次访问。还有后继时，`handoff` 指向通知方栈上的一次性原子标志。撤掉最后一个后继的线程在锁内先清指针，再与回调返回后的通知方争用标志。撤销方先置位，通知方 acquire 读到结果即可返回，不再访问 source；通知方先置位，才可重新加锁并清指针，栈标志在此之前一直有效。
+- **交接期间的等待**：若撤销方已摘空链表却输掉交接，它带着 `kRelockingFlag` 解锁。其他注销者保留该位，只有通知方看到空链并最终解锁时才清位（release/acquire），此后才允许销毁 source。此时用户回调已经返回，不会持锁等待、等自己或等另一个用户回调。
+
 ## 数据与存储
 
 值只存放在 op state 里；子 op 作为父 op 的成员嵌套，整条管道是一个连续对象，通常位于 `sync_wait` 的栈帧上。子接收者只是一个指向父 op 的指针：

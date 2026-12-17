@@ -115,6 +115,38 @@ TEST_CASE("a callback may destroy the source running it, with the callbacks yet 
     CHECK(owner->source.request_stop());
 }
 
+TEST_CASE("stop handoff: the last pending callback can be removed while an outer callback unwinds") {
+    auto source = std::optional<lexec::inplace_stop_source>{std::in_place};
+    auto calls = 0;
+    auto pending = std::optional<counting_callback>{std::in_place, source->get_token(), count_calls{&calls}};
+    auto nested = lexec::inplace_stop_source{};
+    auto const forward = [&nested]() noexcept { nested.request_stop(); };
+    auto outer = std::optional<lexec::inplace_stop_callback<decltype(forward)>>{std::in_place, source->get_token(), forward};
+    auto phase = std::atomic<int>{0};
+    auto const inner = lexec::inplace_stop_callback{nested.get_token(), [&]() noexcept {
+        outer.reset();
+        phase.store(1, std::memory_order_release);
+        // Schedule the return without publishing the destruction back to the notifier.
+        while (phase.load(std::memory_order_relaxed) != 2) {
+            std::this_thread::yield();
+        }
+    }};
+    auto requester = std::thread{[&source] { source->request_stop(); }};
+    while (phase.load(std::memory_order_acquire) == 0) {
+        std::this_thread::yield();
+    }
+    pending.reset();
+    source.emplace();
+    pending.emplace(source->get_token(), count_calls{&calls});
+    phase.store(2, std::memory_order_relaxed);
+    requester.join();
+
+    // The old request must not pick up the new source's callbacks at the same address.
+    CHECK(calls == 0);
+    CHECK(source->request_stop());
+    CHECK(calls == 1);
+}
+
 TEST_CASE("destroying a callback waits while another thread runs it") {
     for (auto iteration = 0; iteration < 500; ++iteration) {
         auto source = lexec::inplace_stop_source{};

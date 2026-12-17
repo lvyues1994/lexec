@@ -8,9 +8,11 @@
 
 #include <atomic>
 #include <exception>
+#include <memory>
 #include <thread>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -114,6 +116,28 @@ TEST_CASE("a receiver may destroy when_any as soon as a stop request completes i
     source.request_stop();
     CHECK(log.stopped_count == 1);
     CHECK(log.total() == 1);
+}
+
+TEST_CASE("stop handoff: another thread can destroy when_any on completion before joining the requester") {
+    auto const run = [](auto child) {
+        auto source = lexec::inplace_stop_source{};
+        auto done = std::atomic<int>{0};
+        auto sndr = lexec::write_env(lexec::when_any(std::move(child)), lexec::prop{lexec::get_stop_token, source.get_token()});
+        using operation = lexec::connect_result_t<decltype(sndr), flag_receiver>;
+        // Free the storage before join so sanitizers can detect a late access by the notifier.
+        auto op = std::unique_ptr<operation>{new operation(lexec::connect(std::move(sndr), flag_receiver{&done}))};
+        lexec::start(*op);
+        auto requester = std::thread{[&source] { source.request_stop(); }};
+        while (done.load(std::memory_order_acquire) == 0) {
+            std::this_thread::yield();
+        }
+        op.reset();
+        requester.join();
+        CHECK(done.load() == 2);
+    };
+    run(lexec_test::until_stopped_sender{});
+    // let_stopped destroys its predecessor (and its callback) before signalling completion.
+    run(lexec_test::until_stopped_sender{} | lexec::let_stopped([]() noexcept { return lexec::just_stopped(); }));
 }
 
 // Children finish on several threads while stop requests arrive; TSan checks the count.
