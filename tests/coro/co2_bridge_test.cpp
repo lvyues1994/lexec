@@ -10,6 +10,7 @@
 #include <exception>
 #include <ostream>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <tuple>
@@ -74,6 +75,48 @@ CO2_END
 auto await_int_error() CO2_BEG(co2::Task<int>, ()) {
     CO2_AWAIT(lexec::just_error(5));
     CO2_RETURN(0);
+}
+CO2_END
+
+struct throwing_category final : std::error_category {
+    char const *name() const noexcept override { return "throwing"; }
+    std::string message(int) const override { throw std::logic_error{"message"}; }
+};
+
+struct ref_error_sender {
+    struct error {
+        error() = default;
+        error(error const &) { throw std::runtime_error{"copy"}; }
+    };
+
+    using sender_concept = lexec::sender_t;
+    using completion_signatures = lexec::completion_signatures<set_error_t(error const &)>;
+
+    template <class Rcvr>
+    struct operation {
+        using operation_state_concept = lexec::operation_state_t;
+
+        ~operation() { ++destroyed; }
+        void start() & noexcept {
+            auto const e = error{};
+            lexec::set_error(std::move(rcvr), e);
+        }
+
+        Rcvr rcvr;
+        int &destroyed;
+    };
+
+    template <class Rcvr>
+    operation<Rcvr> connect(Rcvr rcvr) const noexcept {
+        return {std::move(rcvr), destroyed};
+    }
+
+    int &destroyed;
+};
+
+template <class Sndr>
+auto await_error(Sndr sndr) CO2_BEG(co2::Task<>, (sndr)) {
+    CO2_AWAIT(lexec::coro::as_awaitable(std::move(sndr)));
 }
 CO2_END
 
@@ -147,6 +190,33 @@ TEST_CASE("an awaited sender's error is thrown into the coroutine") {
     CHECK_THROWS_AS(co2::syncWait(await_exception()), std::runtime_error);
     CHECK_THROWS_AS(co2::syncWait(await_error_code()), std::system_error);
     CHECK_THROWS_AS(co2::syncWait(await_int_error()), int);
+}
+
+TEST_CASE("co2 delivers error conversion failures once") {
+    auto const category = throwing_category{};
+    auto const code = lexec::just_error(std::error_code{1, category});
+    auto destroyed = 0;
+    auto const ref = ref_error_sender{destroyed};
+    CHECK_THROWS_WITH_AS(co2::syncWait(await_error(code)), "message", std::logic_error);
+    CHECK_THROWS_WITH_AS(co2::syncWait(await_error(ref)), "copy", std::runtime_error);
+    CHECK(destroyed == 1);
+
+    // Complete after await_suspend returns and count the Task's final transfers.
+    auto const check_deferred = [](auto sndr) {
+        auto executor = co2::ManualExecutor{};
+        auto task = await_error(lexec::starts_on(lexec::coro::scheduler{executor}, std::move(sndr)));
+        using receiver = lexec_test::checked_receiver<set_value_t(), set_error_t(std::exception_ptr), set_stopped_t()>;
+        auto log = lexec_test::completion_log{};
+        auto op = lexec::connect(lexec::coro::as_sender(std::move(task)), receiver{&log});
+        lexec::start(op);
+        CHECK(log.total() == 0);
+        CHECK(executor.run() == 1);
+        CHECK(log.error_count == 1);
+        CHECK(log.total() == 1);
+    };
+    check_deferred(code);
+    check_deferred(ref);
+    CHECK(destroyed == 2);
 }
 
 TEST_CASE("an awaited sender's stopped completion is thrown as stopped_error") {

@@ -25,6 +25,7 @@
 #include <lexec/core/scheduler.hpp>
 #include <lexec/core/sender.hpp>
 #include <lexec/detail/config.hpp>
+#include <lexec/detail/exception_ptr.hpp>
 #include <lexec/detail/meta.hpp>
 #include <lexec/stop_token.hpp>
 
@@ -36,7 +37,6 @@
 #include <cstddef>
 #include <exception>
 #include <new>
-#include <system_error>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -80,7 +80,6 @@ struct stop_callback : private ::co2::stop_callback<Fn> {
 
 namespace detail {
 
-using lexec::detail::remove_cvref_t;
 using lexec::detail::type_list;
 
 // A handwritten co2 frame: the target of a Task's final transfer, or the handle a co2
@@ -152,17 +151,6 @@ template <class Sndr>
 using awaited_value_t = typename awaited_value<lexec::detail::gather_signatures_t<
     set_value_t, completion_signatures_of_t<Sndr, awaiter_env>, type_list, type_list>>::type;
 
-template <class E>
-std::exception_ptr as_exception_ptr(E &&error) noexcept {
-    if constexpr (std::is_same_v<remove_cvref_t<E>, std::exception_ptr>) {
-        return static_cast<E &&>(error);
-    } else if constexpr (std::is_same_v<remove_cvref_t<E>, std::error_code>) {
-        return std::make_exception_ptr(std::system_error(error));
-    } else {
-        return std::make_exception_ptr(static_cast<E &&>(error));
-    }
-}
-
 template <class Sndr>
 struct sender_awaiter;
 
@@ -186,7 +174,7 @@ struct awaiter_receiver {
 
     template <class E>
     void set_error(E &&error) && noexcept {
-        awaiter->complete_with_error(as_exception_ptr(static_cast<E &&>(error)));
+        awaiter->complete_with_error(lexec::detail::as_exception_ptr(static_cast<E &&>(error)));
     }
 
     void set_stopped() && noexcept { awaiter->complete(sender_awaiter<Sndr>::outcome_kind::stopped); }

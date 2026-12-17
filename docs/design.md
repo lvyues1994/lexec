@@ -186,6 +186,7 @@ struct then_op {
 - **在 co2 协程里等待 sender**：lexec 的 sender 可以直接 `CO2_AWAIT(sndr)`（`lexec::detail` 里的 `operator_co_await` 经 ADL 被 co2 找到），其他命名空间的 sender 用 `coro::as_awaitable(sndr)`。结果与标准的 sender-awaitable 相同：一个值、`void`，或多个值的 `std::tuple`；错误以异常抛出（`exception_ptr` 原样，`error_code` 变成 `system_error`，其余包装成异常）。
   - co2 把 awaiter 移进帧里的 awaiter 槽，所以 awaiter 在 `await_suspend` 之前只存 sender，到了最终地址才在同一块存储里 connect，op state 由此不必可移动；`schedule(pool)` 这类操作因此放得进 co2 的 64 字节内联槽，不分配。代价是 sender 在 connect 之前多移动一次。
   - 在 `start` 里、在同一线程上同步完成的 sender 不挂起协程，同步 sender 的循环不会加深栈；其他完成都在完成处恢复协程，即使 `start` 还没返回（co2 在调用 `await_suspend` 之前就把协程视为挂起），因此 `schedule` 之后协程一定在调度器的线程上继续。
+  - `set_error` 与 `sync_wait` 共用 `lexec::detail::as_exception_ptr`，在错误引用仍有效时完成转换。若构造 `system_error` 或复制、移动错误失败，awaiter 保存转换异常，仍只完成一次，由 `await_resume` 重抛。异常离开协程体时，co2 先销毁 awaiter 和 op state，再由 `Task` 保存异常，供 `co2::syncWait` 重抛或 `coro::as_sender` 转交。
   - 被等待的 sender 看到的环境只有协程的 stop token：co2 的 `stop_token` 包成 lexec 的可停止 token `coro::stop_token`，其回调就是 co2 的侵入式 `stop_callback`，不分配。
 - **co2 的 `Task` 当作 sender**：`coro::as_sender(task)`。op state 里有一个手写的 co2 帧，作为 Task 最终转移的目标，所以除 Task 自己的帧外不分配。接收者的 token 是 `coro::stop_token` 时直接传给 Task；不可停止时传空 token；否则建一个 co2 `stop_source` 并注册 lexec 回调转发停止请求（`stop_source` 分配一次）。
 - **co2 的 `Scheduler` 当作 lexec 调度器**：`coro::scheduler{pool}`，排队的是嵌在操作里的帧，不分配。
