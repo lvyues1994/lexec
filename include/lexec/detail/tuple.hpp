@@ -8,9 +8,15 @@
 
 namespace lexec::detail {
 
-// Empty elements are stored as base classes rather than [[no_unique_address]] members:
-// Clang 18 crashes generating code for nested aggregate initialization of the latter.
-template <std::size_t I, class T, bool = std::is_empty_v<T> and not std::is_final_v<T>>
+// Use empty bases rather than [[no_unique_address]] members (Clang 18 crashes on
+// nested aggregate initialization of the latter). Initializing a base from a
+// prvalue may need an implicit, trivial move or, for a const prvalue, copy.
+template <class T>
+inline constexpr bool use_empty_base_v =
+    std::conjunction_v<std::is_empty<T>, std::negation<std::is_final<T>>, std::is_trivially_move_constructible<T>,
+                       std::is_trivially_copy_constructible<T>, std::is_convertible<T const &, T>>;
+
+template <std::size_t I, class T, bool = use_empty_base_v<T>>
 struct box {
     T value;
 };

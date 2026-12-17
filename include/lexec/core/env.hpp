@@ -92,6 +92,12 @@ struct env {
     constexpr explicit env(Envs... envs_) noexcept((std::is_nothrow_move_constructible_v<Envs> and ...))
         : envs{{static_cast<Envs &&>(envs_)}...} {}
 
+    // GCC 11 tries to move immovable members in a constexpr constructor even
+    // when initialized from prvalues. This path constructs them in place.
+    template <class... Make, std::enable_if_t<sizeof...(Make) == sizeof...(Envs), int> = 0>
+    explicit env(std::in_place_t, Make const &...make) noexcept(noexcept(detail::tuple<Envs...>{{make()}...}))
+        : envs{{make()}...} {}
+
     template <class Query, class... Args, class = detail::enable_env_query_t<Query, detail::type_list<Args...>, Envs...>>
     constexpr decltype(auto) query(Query query_tag, Args &&...args) const noexcept {
         constexpr auto index = detail::first_env_with_query_v<Query, detail::type_list<Args...>, Envs...>;
@@ -133,6 +139,11 @@ using env_of_t = decltype(get_env(std::declval<T>()));
 
 namespace detail {
 
+// Only an lvalue returned by get_env outlives the view. Even a mutable lvalue is read-only here.
+template <class Env>
+using stored_env_t = std::conditional_t<std::is_lvalue_reference_v<Env>, std::remove_reference_t<Env> const &,
+                                        remove_cvref_t<Env>>;
+
 // Exposes only the forwarding queries of the wrapped environment.
 template <class Env>
 struct fwd_env {
@@ -155,12 +166,40 @@ struct fwd_env_of<fwd_env<Env>> {
     using type = fwd_env<Env>;
 };
 
+// Reuse a borrowed view without tying its lifetime to the intermediate wrapper.
+// An owning lvalue, in contrast, must itself be borrowed.
 template <class Env>
-using fwd_env_t = typename fwd_env_of<remove_cvref_t<Env>>::type;
+struct fwd_env_of<fwd_env<Env const &> const &> {
+    using type = fwd_env<Env const &>;
+};
 
 template <class Env>
-constexpr fwd_env_t<Env> make_fwd_env(Env &&base) noexcept {
+using fwd_env_t = typename fwd_env_of<stored_env_t<Env>>::type;
+
+template <class Env>
+constexpr fwd_env_t<Env> make_fwd_env(Env &&base) noexcept(noexcept(fwd_env_t<Env>{static_cast<Env &&>(base)})) {
     return fwd_env_t<Env>{static_cast<Env &&>(base)};
+}
+
+// Passing get_env's prvalue through an Env && parameter would materialize it and require a move.
+template <class T>
+constexpr fwd_env_t<env_of_t<T>> get_fwd_env(T const &obj) noexcept {
+    return fwd_env_t<env_of_t<T>>{lexec::get_env(obj)};
+}
+
+template <class... Make>
+constexpr auto join_env_with(Make const &...make) noexcept {
+    using result = env<stored_env_t<decltype(make())>...>;
+    if constexpr ((std::is_trivially_move_constructible_v<stored_env_t<decltype(make())>> and ...)) {
+        return result{make()...};
+    } else {
+        return result{std::in_place, make...};
+    }
+}
+
+template <class First, class T>
+constexpr auto join_fwd_env(First const &first, T const &obj) noexcept {
+    return join_env_with(first, [&obj] { return detail::get_fwd_env(obj); });
 }
 
 // Answers every query of an environment that outlives it, without copying it.

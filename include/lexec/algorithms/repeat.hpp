@@ -175,7 +175,7 @@ struct loop_receiver {
 
     void set_stopped() && noexcept { lexec::set_stopped(static_cast<Rcvr &&>(*state->rcvr)); }
 
-    fwd_env_t<env_of_t<Rcvr>> get_env() const noexcept { return make_fwd_env(lexec::get_env(*state->rcvr)); }
+    fwd_env_t<env_of_t<Rcvr>> get_env() const noexcept { return detail::get_fwd_env(*state->rcvr); }
 
     loop_state<Tag, Sndr, Rcvr> *state;
 };

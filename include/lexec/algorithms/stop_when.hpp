@@ -131,7 +131,7 @@ struct stop_when_sender {
         }
     }
 
-    decltype(auto) get_env() const noexcept { return make_fwd_env(lexec::get_env(sndr)); }
+    decltype(auto) get_env() const noexcept { return detail::get_fwd_env(sndr); }
 
     Sndr sndr;
     inplace_stop_token extra;

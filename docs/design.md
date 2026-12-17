@@ -126,7 +126,9 @@ struct then_op {
             op->complete(static_cast<Vs &&>(vs)...);
         }
         // 返回类型必须显式写出：推导它需要 then_op 完整，而此时 then_op 尚未定义完。
-        auto get_env() const noexcept -> env_of_t<Rcvr> { return lexec::get_env(op->rcvr); }
+        auto get_env() const noexcept -> detail::fwd_env_t<env_of_t<Rcvr>> {
+            return detail::get_fwd_env(op->rcvr);
+        }
     };
 
     explicit then_op(Child &&child_, Fn &&fn_, Rcvr &&rcvr_)
@@ -143,6 +145,10 @@ struct then_op {
     connect_result_t<Child, child_receiver> child;
 };
 ```
+
+转发环境时，完成签名和运行时构造都以原始 `get_env` 表达式为准。返回左值时只借用 `const` 引用，提供者须保证环境在查询期间存活；返回纯右值时由包装器直接持有。`let_*` 在绑定到命名形参前就完成转发，避免把临时环境误判为左值。组合环境直接在 `detail::tuple` 的槽内构造；空元素也只有在可平凡复制和移动时才用空基类优化，避免在 `noexcept` 路径中复制或移动环境。
+
+普通适配器只传递可转发的查询，重复转发不复制底层环境。`when_all` / `when_any` 的停止令牌、`let_*` 和 `continues_on` 提供的调度信息优先；`write_env` 先查写入的环境，再查接收者的**全部**查询。
 
 不用就不付费：
 

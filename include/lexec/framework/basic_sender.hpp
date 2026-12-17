@@ -45,7 +45,7 @@ struct default_impls {
     template <class Data, class... Child>
     static constexpr auto get_attrs(Data const &, [[maybe_unused]] Child const &...child) noexcept {
         if constexpr (sizeof...(Child) == 1) {
-            return make_fwd_env(lexec::get_env(child)...);
+            return detail::get_fwd_env(child...);
         } else {
             return env<>{};
         }
@@ -53,7 +53,7 @@ struct default_impls {
 
     template <class Index, class State, class Rcvr>
     static constexpr auto get_env(Index, State &, Rcvr const &rcvr) noexcept -> fwd_env_t<env_of_t<Rcvr const &>> {
-        return make_fwd_env(lexec::get_env(rcvr));
+        return detail::get_fwd_env(rcvr);
     }
 
     template <class Sndr, class Rcvr>

@@ -19,24 +19,17 @@ namespace detail {
 // The written environment answers first; every query of the receiver's environment,
 // forwarding or not, remains visible behind it.
 template <class Written, class... Env>
-struct write_env_joined {
-    using type = env<env_ref<Written>>;
-};
-
-template <class Written, class Env>
-struct write_env_joined<Written, Env> {
-    using type = env<env_ref<Written>, Env>;
-};
+using write_env_joined_t = env<env_ref<Written>, stored_env_t<Env>...>;
 
 struct write_env_impls : default_impls {
     template <class Self, class... Env>
-    using completions =
-        completion_signatures_of_t<child_of_t<Self, 0>, typename write_env_joined<data_of_t<Self>, Env...>::type>;
+    using completions = completion_signatures_of_t<child_of_t<Self, 0>, write_env_joined_t<data_of_t<Self>, Env...>>;
 
     template <class Index, class Written, class Rcvr>
     static constexpr auto get_env(Index, Written const &written, Rcvr const &rcvr) noexcept
-        -> env<env_ref<Written>, env_of_t<Rcvr const &>> {
-        return env<env_ref<Written>, env_of_t<Rcvr const &>>{env_ref<Written>{&written}, lexec::get_env(rcvr)};
+        -> write_env_joined_t<Written, env_of_t<Rcvr>> {
+        return detail::join_env_with([&written] { return env_ref<Written>{&written}; },
+                                     [&rcvr]() -> decltype(auto) { return lexec::get_env(rcvr); });
     }
 };
 
