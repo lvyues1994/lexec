@@ -1,3 +1,4 @@
+#include "../support/test_receivers.hpp"
 #include "../support/test_senders.hpp"
 
 #include <lexec/execution.hpp>
@@ -9,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <variant>
@@ -103,6 +105,64 @@ TEST_CASE("sync_wait provides a run_loop scheduler to the sender") {
     auto const result = lexec::sync_wait(env_probe_sender{});
     REQUIRE(result.has_value());
     CHECK(std::get<0>(*result));
+}
+
+TEST_CASE("nested sync_wait and sync_wait_with_variant finish synchronous repeats on the caller") {
+    auto const check = [](auto const wait) {
+        auto log = lexec_test::completion_log{};
+        auto probe = lexec::connect(lexec::repeat_n(lexec::just(), 64),
+                                    lexec_test::checked_receiver<lexec::set_value_t()>{&log});
+        auto const caller = std::this_thread::get_id();
+        auto runs_on_caller = 0;
+        auto completed = false;
+        auto const count = [&runs_on_caller, caller]() noexcept {
+            if (std::this_thread::get_id() == caller) {
+                ++runs_on_caller;
+            }
+        };
+        auto const outer = lexec::just() | lexec::then([&] {
+            // Start the probe without waiting for it. If it queued on the outer
+            // repeat, it will finish after this callback and a blocking repeat here would hang.
+            wait(lexec::just() | lexec::then([&probe]() noexcept { lexec::start(probe); }));
+            if (log.value_count == 1) {
+                completed = wait(lexec::repeat_n(lexec::just() | lexec::then(count), 64)).has_value();
+            }
+        });
+        CHECK(lexec::sync_wait(lexec::repeat_n(outer, 1)).has_value());
+        CHECK(log.value_count == 1);
+        CHECK(completed);
+        CHECK(runs_on_caller == 64);
+    };
+    check(lexec::sync_wait);
+    check(lexec::sync_wait_with_variant);
+}
+
+TEST_CASE("nested sync_wait restores the outer trampoline and its FIFO queue") {
+    auto const scheduler = lexec::trampoline_scheduler{1};
+    auto order = std::string{};
+    auto log = lexec_test::completion_log{};
+    auto const record = [&](char const event) {
+        return lexec::connect(lexec::schedule(scheduler) | lexec::then([&order, event]() noexcept { order += event; }),
+                              lexec_test::checked_receiver<lexec::set_value_t()>{&log});
+    };
+    auto first = record('a');
+    auto inner = record('i');
+    auto second = record('b');
+    auto last = record('c');
+    auto const outer = lexec::schedule(scheduler) | lexec::then([&] {
+        lexec::start(first);
+        lexec::sync_wait(lexec::read_env(lexec::get_scheduler) | lexec::let_value([&inner](auto loop) noexcept {
+                             return lexec::schedule(loop) | lexec::then([&inner]() noexcept { lexec::start(inner); });
+                         }));
+        lexec::start(second);
+#if LEXEC_HAS_EXCEPTIONS
+        CHECK_THROWS_AS(lexec::sync_wait_with_variant(failing_sender{42}), int);
+#endif
+        lexec::start(last);
+        order += '|';
+    });
+    CHECK(lexec::sync_wait(outer).has_value());
+    CHECK(order == "i|abc");
 }
 
 #if LEXEC_HAS_EXCEPTIONS

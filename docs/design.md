@@ -300,6 +300,7 @@ lexec/
     - 每一轮以左值重新 connect 子 sender，上一轮的 op state 在它自己的完成里被替换；`repeat_until` 的子 sender 以一个可转换为 `bool` 的值完成，`true` 结束循环，`std::false_type` 永不结束；`repeat` 只因错误或停止结束；`repeat_n` 为 0 时不启动子 sender 直接完成；
     - 每一轮都经过 trampoline 开始：同一线程上嵌套超过 16 层或栈增长超过 4096 字节时，这一轮排进最外层那次运行的队列，等栈退回去再执行，所以同步完成的循环不会撑爆栈；开始之前检查接收者的 stop token，已请求停止则以 set_stopped 结束；
     - trampoline 的队列是侵入式的，循环状态本身就是队列节点，不分配；`thread_local` 只有一个指向最外层运行的指针；
+    - `sync_wait` 和 `sync_wait_with_variant` 在 `connect` 前暂时清空这个线程局部指针，让启动和驱动 `run_loop` 期间的循环独立运行，不必等外层回调返回。退出时（包括异常退出）由 RAII 恢复原帧，不执行或重排外层队列；
     - 与 stdexec 的不同：结束时不先销毁子 op、也不复制错误，错误按引用原样转发，子 op 随循环 op 一起销毁，所以复制错误不会带来 `exception_ptr`；每一轮不另外 connect 一个 trampoline 的 schedule sender（stdexec 用 `sequence(schedule(trampoline), child)`），循环状态直接挂到 trampoline 上；stdexec 的 trampoline 在最外层那次运行里没有记录栈的起点，第一层嵌套总会被排队，这里从最外层开始计量；
     - 循环不报告完成调度器；完成 domain 是可能发出该完成的各处的公共 domain：值完成来自子 sender 的值完成（`repeat_n` 另有计数为 0 时的启动处），错误来自子 sender 的错误和值完成（重新 connect 的异常在后者里发出），停止来自子 sender 的停止、值完成和启动处。
 

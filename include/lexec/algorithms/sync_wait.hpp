@@ -9,6 +9,7 @@
 #include <lexec/detail/config.hpp>
 #include <lexec/detail/meta.hpp>
 #include <lexec/schedulers/run_loop.hpp>
+#include <lexec/schedulers/trampoline_scheduler.hpp>
 
 #include <exception>
 #include <optional>
@@ -148,6 +149,7 @@ struct sync_wait_receiver {
 // optimization for deduced return types, which would move the result once more.
 template <class Result, bool InVariant, class Sndr>
 Result run_sync_wait(Sndr &&sndr) {
+    auto const suspended = trampoline_suspension{};
     auto state = sync_wait_state{};
     auto result = Result{};
     auto op = lexec::connect(static_cast<Sndr &&>(sndr), sync_wait_receiver<Result, InVariant>{&state, &result});
