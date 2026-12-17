@@ -87,6 +87,11 @@ struct throws_on_copy {
     throws_on_copy() = default;
     throws_on_copy(throws_on_copy const &) { throw std::runtime_error{"copy"}; }
 };
+
+struct throwing_category final : std::error_category {
+    char const *name() const noexcept override { return "throwing"; }
+    std::string message(int) const override { throw std::logic_error{"message"}; }
+};
 #endif
 
 using int_or_string_result = std::optional<std::variant<std::tuple<int>, std::tuple<std::string>>>;
@@ -173,6 +178,20 @@ TEST_CASE("sync_wait rethrows errors") {
     CHECK_THROWS_AS(lexec::sync_wait(failing_sender{42}), int);
     CHECK_THROWS_AS(lexec::sync_wait(lexec::just(1) | lexec::then([](int) -> int { throw std::logic_error{"then"}; })),
                     std::logic_error);
+}
+
+TEST_CASE("sync_wait rethrows message failures") {
+    auto const category = throwing_category{};
+    auto const error = std::error_code{1, category};
+    CHECK_THROWS_AS(lexec::sync_wait(failing_sender{error}), std::logic_error);
+    CHECK_THROWS_AS(lexec::sync_wait_with_variant(failing_sender{error}), std::logic_error);
+}
+
+TEST_CASE("sync_wait rethrows error copy failures") {
+    using sender = failing_sender<throws_on_copy const &>;
+    auto const error = throws_on_copy{};
+    CHECK_THROWS_AS(lexec::sync_wait(sender{error}), std::runtime_error);
+    CHECK_THROWS_AS(lexec::sync_wait_with_variant(sender{error}), std::runtime_error);
 }
 
 // The result holds a copy of a value sent by reference; the copy's exception is rethrown.

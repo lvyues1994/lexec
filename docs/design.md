@@ -100,6 +100,8 @@ struct my_sender {
 5. **完成后不再访问 `this`**：接收方可能在完成回调里销毁整个 op。
 6. **签名诚实**：只调用声明过的完成；`set_error_t(std::exception_ptr)` 只在用户函数可能抛异常时出现。
 
+`sync_wait` 和 `sync_wait_with_variant` 在 `set_error` 中共用 `detail::as_exception_ptr`：`exception_ptr` 原样传递，`error_code` 转成 `system_error`，其他错误用 `make_exception_ptr` 包装。`make_exception_ptr` 本身是 `noexcept`，但调用前构造 `system_error`（包括调用错误类别的 `message`）或复制、移动实参都可能抛出。只在转换时捕获异常，失败时返回 `std::current_exception()`。接收者保存结果后再调用一次 `loop.finish()`，由等待线程重抛。关闭异常时不编译这个转换，收到错误仍调用 `std::terminate()`。
+
 ## 数据与存储
 
 值只存放在 op state 里；子 op 作为父 op 的成员嵌套，整条管道是一个连续对象，通常位于 `sync_wait` 的栈帧上。子接收者只是一个指向父 op 的指针：
@@ -203,7 +205,7 @@ lexec/
   cmake/         仅用于自身开发构建的选项
   include/lexec/
     execution.hpp  execution_policy.hpp  stop_token.hpp  any_sender_of.hpp（类型擦除，需单独包含）
-    detail/      config.hpp meta.hpp tuple.hpp spin_wait.hpp manual_variant.hpp
+    detail/      config.hpp meta.hpp tuple.hpp spin_wait.hpp manual_variant.hpp exception_ptr.hpp
     core/        completion_tags.hpp completion_signatures.hpp env.hpp queries.hpp domain.hpp
                  transform_sender.hpp receiver.hpp operation_state.hpp sender.hpp
                  sender_traits.hpp scheduler.hpp
