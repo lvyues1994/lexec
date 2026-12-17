@@ -54,30 +54,43 @@ struct move_probe {
     bool const &fail;
 };
 
-// Counts allocations through it, and hands them to std::allocator.
+} // namespace
+
+// The allocator is part of the environment of let_stopped's receiver archetype,
+// so give it external linkage.
+namespace counting_scope_test {
+
 template <class T>
 struct counting_allocator {
     using value_type = T;
 
     counting_allocator() = default;
-    explicit counting_allocator(int *count_) noexcept : count(count_) {}
+    explicit counting_allocator(int *count_, int *released_ = nullptr) noexcept : count(count_), released(released_) {}
     template <class U>
-    counting_allocator(counting_allocator<U> const &other) noexcept : count(other.count) {}
+    counting_allocator(counting_allocator<U> const &other) noexcept : count(other.count), released(other.released) {}
 
     T *allocate(std::size_t const n) {
         ++*count;
         return std::allocator<T>{}.allocate(n);
     }
 
-    void deallocate(T *const p, std::size_t const n) noexcept { std::allocator<T>{}.deallocate(p, n); }
+    void deallocate(T *const p, std::size_t const n) noexcept {
+        std::allocator<T>{}.deallocate(p, n);
+        if (released != nullptr) {
+            ++*released;
+        }
+    }
 
     friend bool operator==(counting_allocator const &a, counting_allocator const &b) noexcept { return a.count == b.count; }
     friend bool operator!=(counting_allocator const &a, counting_allocator const &b) noexcept { return a.count != b.count; }
 
     int *count = nullptr;
+    int *released = nullptr;
 };
 
-} // namespace
+} // namespace counting_scope_test
+
+using counting_scope_test::counting_allocator;
 
 TEST_CASE("an unused counting scope can be destroyed without joining") {
     auto scope = lexec::simple_counting_scope{};
@@ -366,6 +379,89 @@ TEST_CASE("a consumer may go as soon as its stop request stops the work") {
     CHECK(log.stopped_count == 1);
     CHECK(log.total() == 1);
     CHECK(lexec::sync_wait(scope.join()).has_value());
+}
+
+TEST_CASE("spawn_future cancellation delivers ready results and results produced by the stop request") {
+    struct received {
+        int value = 0;
+        int error = 0;
+    };
+    auto const run = [](auto work, bool const pre_cancelled) {
+        auto scope = lexec::counting_scope{};
+        auto source = lexec::inplace_stop_source{};
+        auto allocated = 0;
+        auto released = 0;
+        auto const alloc = counting_allocator<std::byte>{&allocated, &released};
+        auto future = lexec::spawn_future(std::move(work), scope.get_token(), lexec::prop{lexec::get_allocator, alloc});
+        if (pre_cancelled) {
+            source.request_stop();
+        }
+        auto result = received{};
+        auto log = lexec_test::completion_log{};
+        auto observed = std::move(future) | lexec::then([&result](int v) noexcept { result.value = v; }) |
+                        lexec::upon_error([&result](int e) noexcept { result.error = e; });
+        lexec_test::start_destroyed_on_completion(
+            lexec::write_env(std::move(observed), lexec::prop{lexec::get_stop_token, source.get_token()}), log);
+        if (not pre_cancelled) {
+            CHECK(log.total() == 0);
+            source.request_stop();
+        }
+        CHECK(log.total() == 1);
+        CHECK(allocated == 1);
+        CHECK(released == 1);
+        CHECK(lexec::sync_wait(scope.join()).has_value());
+        return result;
+    };
+
+    CHECK(run(lexec::just(42), true).value == 42);
+    CHECK(run(lexec::just_error(9), true).error == 9);
+    for (auto const pre_cancelled : {true, false}) {
+        CAPTURE(pre_cancelled);
+        auto value = lexec_test::until_stopped_sender{} | lexec::upon_stopped([]() noexcept { return 42; });
+        auto error = lexec_test::until_stopped_sender{} | lexec::let_stopped([]() noexcept { return lexec::just_error(9); });
+        CHECK(run(std::move(value), pre_cancelled).value == 42);
+        CHECK(run(std::move(error), pre_cancelled).error == 9);
+    }
+}
+
+TEST_CASE("spawn_future cancellation and late or concurrent completion release the scope once") {
+    auto const run = [](bool const concurrent) {
+        auto scope = lexec::simple_counting_scope{};
+        auto loop = lexec::run_loop{};
+        auto source = lexec::inplace_stop_source{};
+        auto allocated = 0;
+        auto released = 0;
+        auto const alloc = counting_allocator<std::byte>{&allocated, &released};
+        auto future = lexec::spawn_future(lexec::unstoppable(lexec::schedule(loop.get_scheduler())), scope.get_token(),
+                                          lexec::prop{lexec::get_allocator, alloc});
+        auto joined = lexec_test::completion_log{};
+        auto join = lexec::connect(scope.join(), lexec_test::checked_receiver<set_value_t()>{&joined});
+        lexec::start(join);
+        auto log = lexec_test::completion_log{};
+        lexec_test::start_destroyed_on_completion(
+            lexec::write_env(std::move(future), lexec::prop{lexec::get_stop_token, source.get_token()}), log);
+        loop.finish();
+        if (concurrent) {
+            auto worker = std::thread{[&loop] { loop.run(); }};
+            source.request_stop();
+            worker.join();
+        } else {
+            source.request_stop();
+            CHECK(log.stopped_count == 1);
+            CHECK(released == 0);
+            CHECK(joined.total() == 0);
+            loop.run();
+        }
+        CHECK(log.total() == 1);
+        CHECK(log.error_count == 0);
+        CHECK(allocated == 1);
+        CHECK(released == 1);
+        CHECK(joined.value_count == 1);
+    };
+    run(false);
+    for (auto i = 0; i < 100; ++i) {
+        run(true);
+    }
 }
 
 // Many threads spawn and associate at once; TSan checks the scope's state machine.
