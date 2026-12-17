@@ -36,7 +36,7 @@
 
 namespace lexec {
 
-// The queries a type-erased environment answers, as signatures R(Query) noexcept.
+// The queries a type-erased environment or scheduler answers, as signatures R(Query) noexcept.
 template <class... Sigs>
 struct queries {};
 
@@ -81,15 +81,15 @@ struct query_signature<R(Query) noexcept> {
 };
 
 // Let conjunction stop before instantiating a later query on an unsuitable source.
-template <class Source, class Sig>
-struct safe_erased_query : std::bool_constant<query_signature<Sig>::template accepts<env_of_t<Source const &>>()> {};
+template <class Target, class Sig>
+struct safe_erased_query : std::bool_constant<query_signature<Sig>::template accepts<Target>()> {};
 
 template <class Source, class Queries>
 inline constexpr bool has_nothrow_queries_with_stable_refs_v = false;
 
 template <class Source, class... Sigs>
 inline constexpr bool has_nothrow_queries_with_stable_refs_v<Source, queries<Sigs...>> =
-    std::conjunction_v<safe_erased_query<Source, Sigs>...>;
+    std::conjunction_v<safe_erased_query<env_of_t<Source const &>, Sigs>...>;
 
 template <class Query, class... Sigs>
 struct find_query_signature {};
@@ -503,8 +503,8 @@ class any_scheduler;
 
 namespace detail {
 
-template <class AnySender>
-struct scheduler_vtable {
+template <class AnySender, class... Qs>
+struct scheduler_vtable : query_entry<Qs>... {
     void (*copy)(erased_storage &, erased_storage const &);
     void (*move)(erased_storage &, erased_storage &) noexcept;
     void (*destroy)(erased_storage &) noexcept;
@@ -512,20 +512,30 @@ struct scheduler_vtable {
     bool (*equal)(erased_storage const &, erased_storage const &) noexcept;
 };
 
-template <class AnySender, class Sch>
+template <class AnySender, class Sch, class... Qs>
 struct scheduler_vtable_for {
+    // Let the CPO handle fallback and recursion on the scheduler itself.
+    template <class Sig>
+    static typename query_signature<Sig>::result query(void const *const storage) noexcept {
+        using tag = typename query_signature<Sig>::query;
+        auto const &sch = *erased_storage::get<Sch>(*static_cast<erased_storage const *>(storage));
+        return tag{}(sch);
+    }
+
     static void copy(erased_storage &to, erased_storage const &from) {
         erased_storage::construct<Sch>(to, *erased_storage::get<Sch>(from));
     }
 
-    static AnySender schedule(erased_storage const &storage) { return AnySender(lexec::schedule(*erased_storage::get<Sch>(storage))); }
+    static AnySender schedule(erased_storage const &storage) {
+        return AnySender(lexec::schedule(*erased_storage::get<Sch>(storage)));
+    }
 
     static bool equal(erased_storage const &lhs, erased_storage const &rhs) noexcept {
         return *erased_storage::get<Sch>(lhs) == *erased_storage::get<Sch>(rhs);
     }
 
-    static constexpr scheduler_vtable<AnySender> value{&copy, &erased_storage::move<Sch>, &erased_storage::destroy<Sch>,
-                                                       &schedule, &equal};
+    static constexpr scheduler_vtable<AnySender, Qs...> value{
+        {&query<Qs>}..., &copy, &erased_storage::move<Sch>, &erased_storage::destroy<Sch>, &schedule, &equal};
 };
 
 template <class Scheduler>
@@ -543,7 +553,7 @@ struct any_schedule_sender {
     using completion_signatures = typename AnySender::completion_signatures;
 
     template <class Rcvr>
-    auto connect(Rcvr rcvr) && {
+    auto connect(Rcvr rcvr) && -> decltype(std::declval<AnySender>().connect(std::declval<Rcvr>())) {
         return static_cast<AnySender &&>(sndr).connect(static_cast<Rcvr &&>(rcvr));
     }
 
@@ -557,19 +567,24 @@ struct any_schedule_sender {
 
 // A scheduler of any type whose schedule sender AnySender can hold. Two of them are
 // equal if they hold schedulers of the same type that compare equal.
-template <class AnySender, class SchedulerQueries>
-class any_scheduler {
-    using vtable = detail::scheduler_vtable<AnySender>;
+template <class AnySender, class... Qs>
+class any_scheduler<AnySender, queries<Qs...>> {
+    using vtable = detail::scheduler_vtable<AnySender, Qs...>;
 
 public:
     using scheduler_concept = scheduler_t;
 
     template <class Sch, class S = detail::remove_cvref_t<Sch>,
               std::enable_if_t<not std::is_same_v<S, any_scheduler>, int> = 0,
-              std::enable_if_t<is_scheduler_v<S>, int> = 0>
+              std::enable_if_t<is_scheduler_v<S>, int> = 0,
+              std::enable_if_t<std::conjunction_v<detail::safe_erased_query<S const &, Qs>...>, int> = 0>
     any_scheduler(Sch &&sch) noexcept(
         noexcept(detail::erased_storage::construct<S>(std::declval<detail::erased_storage &>(), static_cast<Sch &&>(sch))))
-        : table(&detail::scheduler_vtable_for<AnySender, S>::value) {
+        : table(&detail::scheduler_vtable_for<AnySender, S, Qs...>::value) {
+        // The schedule sender may itself mention this scheduler. Only check it
+        // once construction is selected, not when probing a conversion.
+        static_assert(std::is_constructible_v<AnySender, schedule_result_t<S const &>>,
+                      "lexec::any_scheduler: the schedule sender cannot be erased as AnySender");
         detail::erased_storage::construct<S>(storage, static_cast<Sch &&>(sch));
     }
 
@@ -591,6 +606,11 @@ public:
     }
 
     ~any_scheduler() { reset(); }
+
+    template <class Query, class Sig = typename detail::find_query_signature<Query, Qs...>::type>
+    typename detail::query_signature<Sig>::result query(Query) const noexcept {
+        return static_cast<detail::query_entry<Sig> const &>(*table).fn(&storage);
+    }
 
     detail::any_schedule_sender<any_scheduler, AnySender> schedule() const {
         return {*this, table->schedule(storage)};

@@ -182,6 +182,10 @@ struct then_op {
 - 只需要值时，改用 `queries<T(Q) noexcept>`；若直接擦除 `read_env(Q{})`，相应地把完成签名改为 `set_value_t(T)`。
 - 需要保留对象身份时，把环境存为接收者或 sender 的成员，改为 `Env const &get_env() const noexcept { return env; }`，并让 `Q` 直接返回稳定对象的左值引用。
 
+`any_scheduler<AnySender, SchedulerQueries>` 只为 `SchedulerQueries` 列出的 `R(Q) noexcept` 增加静态虚表入口，不增加每个对象的存储或分配。构造时分别检查 `AnySender` 能否容纳 `schedule(sch)`、`Q{}(sch)` 是否满足上述规则。查询时直接用所持调度器的 `const` 左值调用 `Q`，不经过 `get_env()`。不能假定借用其成员的引用在调度器移动、赋值或销毁后仍有效。
+
+例如显式列出 `forward_progress_guarantee(get_forward_progress_guarantee_t) noexcept` 时，`run_loop` 调度器保留 `parallel`，`inline_scheduler` 则由查询对象回退到 `weakly_parallel`。未列出时（包括默认空列表），查询对象在擦除层就回退到 `weakly_parallel`。`schedule()` 的 sender 属性仍由 `AnySender` 的属性列表和完成调度器提供，不会附带 `SchedulerQueries`。
+
 ## 放弃的方案
 
 - **`tag_invoke` 定制**：C++26 已改为成员函数（P2855）。`tag_invoke` 依赖 ADL 大重载集，在没有 concepts 的 C++17 下编译更慢、报错更难读，也会让迁移到 std 变难。

@@ -97,6 +97,26 @@ struct throwing_conversion {
 static_assert(not lexec::is_sender_to_v<lexec::any_sender<answering_receiver>,
                                          observing_receiver<answer_env<throwing_conversion>>>);
 
+template <class R>
+struct answering_scheduler : lexec::inline_scheduler {
+    R query(answer_t) const noexcept { return value; }
+    std::decay_t<R> value;
+};
+
+using progress_query = lexec::forward_progress_guarantee(lexec::get_forward_progress_guarantee_t) noexcept;
+
+template <class R>
+using query_scheduler = lexec::any_scheduler<void_sender, lexec::queries<R(answer_t) noexcept, progress_query>>;
+
+static_assert(not std::is_constructible_v<query_scheduler<int>, lexec::inline_scheduler>);
+using fallible_scheduler =
+    lexec::any_scheduler<lexec::any_sender_of<set_value_t(), set_error_t(std::exception_ptr)>>;
+static_assert(not std::is_constructible_v<void_sender, lexec::schedule_result_t<fallible_scheduler>>);
+static_assert(not std::is_constructible_v<query_scheduler<int const &>, answering_scheduler<int>>);
+static_assert(not std::is_constructible_v<query_scheduler<int const &>, answering_scheduler<short const &>>);
+static_assert(not std::is_constructible_v<query_scheduler<int>, answering_scheduler<throwing_conversion>>);
+static_assert(std::is_nothrow_constructible_v<query_scheduler<int>, answering_scheduler<short const &>>);
+
 struct add_one {
     int operator()(int const v) const noexcept { return v + 1; }
 };
@@ -281,4 +301,21 @@ TEST_CASE("an any_scheduler schedules on the scheduler it holds") {
     CHECK(on_pool != scheduler{other_pool.get_scheduler()});
     auto const completes_on = lexec::get_completion_scheduler<set_value_t>(lexec::get_env(lexec::schedule(on_pool)));
     CHECK(completes_on == on_pool);
+}
+
+TEST_CASE("any_scheduler queries its own copy") {
+    auto const first = query_scheduler<int const &>{answering_scheduler<int const &>{{}, 42}};
+    auto copy = first;
+    auto const moved = std::move(copy);
+    CHECK(moved == first);
+    static_assert(std::is_same_v<decltype(answer(moved)), int const &>);
+    CHECK(answer(moved) == 42);
+    CHECK(&answer(moved) != &answer(first));
+    CHECK(moved.query(lexec::get_forward_progress_guarantee) == lexec::forward_progress_guarantee::weakly_parallel);
+
+    auto const sndr = lexec::schedule(moved);
+    auto const attrs = lexec::get_env(sndr);
+    static_assert(not std::is_invocable_v<answer_t, decltype(attrs)>);
+    auto const completes_on = lexec::get_completion_scheduler<set_value_t>(attrs);
+    CHECK(answer(completes_on) == 42);
 }
