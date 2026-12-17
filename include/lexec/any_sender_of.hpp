@@ -407,10 +407,12 @@ public:
     using sender_concept = sender_t;
     using completion_signatures = sigs;
 
+    // Exclude self before instantiating either trait: computing erased completions
+    // can ask the domain whether this same move construction is noexcept.
     template <class Sndr, class S = detail::remove_cvref_t<Sndr>,
-              std::enable_if_t<not std::is_same_v<S, any_sender> and is_sender_v<S> and
-                                   detail::erasable_sender_v<S, sigs, receiver_queries>,
-                               int> = 0>
+              std::enable_if_t<not std::is_same_v<S, any_sender>, int> = 0,
+              std::enable_if_t<is_sender_v<S>, int> = 0,
+              std::enable_if_t<detail::erasable_sender_v<S, sigs, receiver_queries>, int> = 0>
     any_sender(Sndr &&sndr) : table(&detail::sender_vtable_for<sigs, receiver_queries, SenderQueries, S>::value) {
         detail::erased_storage::construct<S>(storage, static_cast<Sndr &&>(sndr));
     }
@@ -524,7 +526,8 @@ public:
     using scheduler_concept = scheduler_t;
 
     template <class Sch, class S = detail::remove_cvref_t<Sch>,
-              std::enable_if_t<not std::is_same_v<S, any_scheduler> and is_scheduler_v<S>, int> = 0>
+              std::enable_if_t<not std::is_same_v<S, any_scheduler>, int> = 0,
+              std::enable_if_t<is_scheduler_v<S>, int> = 0>
     any_scheduler(Sch &&sch) : table(&detail::scheduler_vtable_for<AnySender, S>::value) {
         detail::erased_storage::construct<S>(storage, static_cast<Sch &&>(sch));
     }
