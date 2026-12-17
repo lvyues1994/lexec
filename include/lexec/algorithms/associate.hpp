@@ -6,6 +6,7 @@
 #include <lexec/core/operation_state.hpp>
 #include <lexec/core/receiver.hpp>
 #include <lexec/core/sender.hpp>
+#include <lexec/detail/config.hpp>
 #include <lexec/detail/meta.hpp>
 #include <lexec/framework/sender_adaptor_closure.hpp>
 #include <lexec/scopes/counting_scope.hpp>
@@ -91,10 +92,24 @@ struct associate_sender {
 
     associate_sender(associate_sender &&other) noexcept(std::is_nothrow_move_constructible_v<wrap_sender>)
         : assoc(static_cast<assoc_type &&>(other.assoc)) {
-        if (assoc) {
-            ::new (static_cast<void *>(storage)) wrap_sender(static_cast<wrap_sender &&>(other.sender()));
-            other.sender().~wrap_sender();
+        if (not assoc) {
+            return;
         }
+        auto &source = other.sender();
+        if constexpr (std::is_nothrow_move_constructible_v<wrap_sender> or not LEXEC_HAS_EXCEPTIONS) {
+            ::new (static_cast<void *>(storage)) wrap_sender(static_cast<wrap_sender &&>(source));
+        } else {
+#if LEXEC_HAS_EXCEPTIONS
+            try {
+                ::new (static_cast<void *>(storage)) wrap_sender(static_cast<wrap_sender &&>(source));
+            } catch (...) {
+                // The source is still alive. Restore the association that guards its destruction.
+                other.assoc = static_cast<assoc_type &&>(assoc);
+                throw;
+            }
+#endif
+        }
+        source.~wrap_sender();
     }
 
     associate_sender &operator=(associate_sender const &) = delete;

@@ -288,7 +288,7 @@ lexec/
     - 作用域把状态与计数放在一个原子字里，关联与解除关联都是一次原子更新；最后一次解除关联在同一次更新里把正在 join 的作用域变为 joined，其间不会插入新的关联；登记 join 与完成 join 另外持有一把互斥锁；
     - `join()` 异步完成时经接收者的 `get_start_scheduler` 调度；为此新增该查询，`sync_wait` 的环境与 SCHED-ENV 都回答它；
     - `counting_scope` 的 token 以 `stop-when` 包装 sender，实现为操作里的一个 `inplace_stop_source`，作用域的 token 与接收者的 token 都向它请求停止；
-    - `associate` 的关联随操作存活，操作销毁后才解除；
+    - `associate` 的关联在 `connect` 时转交给操作，操作销毁后才解除。移动 `associate` 的返回值时，若内部 sender 的移动构造抛出异常，原对象仍负责先析构内部 sender、再解除关联，不保证载荷的值不变；
     - `spawn` / `spawn_future` 用环境、sender 环境或 `std::allocator` 中的分配器分配状态，释放内存之后才解除关联；`spawn_future` 的完成、消费、停止、放弃各是一个标志位，每一方都只在自己的 `fetch_or` 之后决定由谁投递结果、由谁销毁状态；消费者的停止请求另占一个「取消中」位：派生的操作可能就在这次请求里完成，这期间完成方和消费方都只置位，请求返回后由取消方决定结果和状态的去向；
   - `any_sender_of`（`lexec/any_sender_of.hpp`，不在 `execution.hpp` 里），形状与 stdexec 的新接口相同：`any_receiver<Sigs, queries<R(Q) noexcept...>>` 描述擦除后的接收者，`any_sender<AnyReceiver, SenderQueries>` 是擦除后的 sender，`any_scheduler<AnySender, SchedulerQueries>` 是擦除后的调度器，`any_sender_of<Sigs...>` 是只有完成签名的简写：
     - 擦除后的接收者是一个指针加一张静态 vtable，环境只回答列出的查询和 `get_stop_token`（`inplace_stop_token`）；接收者的 token 是 `inplace_stop_token` 时直接传递，不可停止时给空 token，否则由操作里的 stop source 转发；

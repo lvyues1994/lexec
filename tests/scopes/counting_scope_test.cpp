@@ -36,6 +36,24 @@ static_assert(lexec_test::same_signature_set_v<
               lexec::completion_signatures_of_t<decltype(lexec::associate(lexec::just(1), std::declval<lexec::simple_counting_scope::token>())),
                                                 lexec::env<>>>);
 
+struct move_probe {
+    move_probe(int &live_, bool const &fail_) noexcept : live(live_), fail(fail_) { ++live; }
+
+    move_probe(move_probe &&other) : live(other.live), fail(other.fail) {
+#if LEXEC_HAS_EXCEPTIONS
+        if (fail) {
+            throw std::runtime_error{"move"};
+        }
+#endif
+        ++live;
+    }
+
+    ~move_probe() { --live; }
+
+    int &live;
+    bool const &fail;
+};
+
 // Counts allocations through it, and hands them to std::allocator.
 template <class T>
 struct counting_allocator {
@@ -147,6 +165,43 @@ TEST_CASE("copying an associate sender makes a new association") {
     }
     // A used scope must be joined, which waits for every sender holding an association.
     CHECK(lexec::sync_wait(scope.join()).has_value());
+}
+
+TEST_CASE("moving an associate sender keeps its association until the payload is destroyed") {
+    auto scope = lexec::simple_counting_scope{};
+    auto const token = scope.get_token();
+    auto log = lexec_test::completion_log{};
+    auto join = lexec::connect(scope.join(), lexec_test::checked_receiver<set_value_t()>{&log});
+
+    // The payload releases a second association. Keep its storage here so even a
+    // skipped destructor fails the checks without leaving the scope unjoinable.
+    auto nested = token.try_associate();
+    auto joined_at_release = -1;
+    auto const release = [&](auto *const held) noexcept {
+        *held = {};
+        joined_at_release = log.value_count;
+    };
+    using nested_owner = std::unique_ptr<decltype(nested), decltype(release)>;
+    auto live = 0;
+    auto fail = false;
+    {
+        auto first = lexec::associate(lexec::just(move_probe{live, fail}, nested_owner{&nested, release}), token);
+        scope.close();
+        lexec::start(join);
+        auto original = std::move(first);
+        CHECK(live == 1);
+        fail = true;
+        auto empty = std::move(first);
+#if LEXEC_HAS_EXCEPTIONS
+        CHECK_THROWS_AS(decltype(original){std::move(original)}, std::runtime_error);
+#endif
+        CHECK(live == 1);
+        CHECK(static_cast<bool>(nested));
+        CHECK(log.value_count == 0);
+    }
+    CHECK(live == 0);
+    CHECK(joined_at_release == 0);
+    CHECK(log.value_count == 1);
 }
 
 TEST_CASE("spawned work runs to completion before join completes") {
