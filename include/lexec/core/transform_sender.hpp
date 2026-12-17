@@ -17,183 +17,121 @@ template <class Sndr, class Env>
 using completion_domain_query_t =
     remove_cvref_t<decltype(get_completion_domain<>(get_env(std::declval<Sndr>()), std::declval<Env const &>()))>;
 
-// The domain whose transformations apply first: where the sender completes.
-template <class Sndr, class Env>
-using completion_domain_of_t = detected_or_t<default_domain, completion_domain_query_t, Sndr, Env>;
-
-// The domain whose transformations apply second: where the operation is started.
-template <class Env>
-using start_domain_of_t = remove_cvref_t<decltype(get_domain(std::declval<Env const &>()))>;
-
-template <class Domain, class Tag, class Sndr, class Env>
-using domain_transform_result_t =
-    decltype(std::declval<Domain>().transform_sender(Tag{}, std::declval<Sndr>(), std::declval<Env const &>()));
-
-enum class transform_kind : unsigned char { identity, by_domain, by_tag };
-
-// default_domain only forwards to the algorithm tag, so it is resolved at that level to
-// avoid instantiating its identity case.
-template <class Domain, class Tag, class Sndr, class Env>
-constexpr transform_kind find_transform_kind() noexcept {
-    if constexpr (not std::is_same_v<Domain, default_domain> and
-                  is_detected_v<domain_transform_result_t, Domain, Tag, Sndr, Env>) {
-        using result = remove_cvref_t<domain_transform_result_t<Domain, Tag, Sndr, Env>>;
-        return std::is_same_v<result, remove_cvref_t<Sndr>> ? transform_kind::identity : transform_kind::by_domain;
-    } else if constexpr (is_detected_v<tag_transform_result_t, Tag, Sndr, Env>) {
-        using result = remove_cvref_t<tag_transform_result_t<Tag, Sndr, Env>>;
-        return std::is_same_v<result, remove_cvref_t<Sndr>> ? transform_kind::identity : transform_kind::by_tag;
-    } else {
-        return transform_kind::identity;
-    }
-}
-
-template <class Domain, class Tag, class Sndr, class Env>
-inline constexpr bool is_identity_transform_v =
-    find_transform_kind<Domain, Tag, Sndr, Env>() == transform_kind::identity;
-
-template <class Domain, class Tag, class Sndr, class Env>
-constexpr bool is_nothrow_transform_step() noexcept {
-    if constexpr (find_transform_kind<Domain, Tag, Sndr, Env>() == transform_kind::by_domain) {
-        return noexcept(std::declval<Domain>().transform_sender(Tag{}, std::declval<Sndr>(), std::declval<Env const &>()));
-    } else {
-        return noexcept(
-            std::declval<tag_of_t<Sndr>>().transform_sender(Tag{}, std::declval<Sndr>(), std::declval<Env const &>()));
-    }
-}
-
-// One transformation that changes the sender's type.
-template <class Domain, class Tag, class Sndr, class Env>
-constexpr decltype(auto) transform_step(Sndr &&sndr, Env const &env) noexcept(
-    is_nothrow_transform_step<Domain, Tag, Sndr, Env>()) {
-    if constexpr (find_transform_kind<Domain, Tag, Sndr, Env>() == transform_kind::by_domain) {
-        return Domain{}.transform_sender(Tag{}, static_cast<Sndr &&>(sndr), env);
-    } else {
-        return tag_of_t<Sndr>{}.transform_sender(Tag{}, static_cast<Sndr &&>(sndr), env);
-    }
-}
-
-template <class Domain, class Tag, class Sndr, class Env>
-using transform_step_result_t =
-    remove_cvref_t<decltype(transform_step<Domain, Tag>(std::declval<Sndr>(), std::declval<Env const &>()))>;
-
-// A value transformation continues in the new sender's completion domain; a start
-// transformation stays in the environment's domain.
+// Completion steps follow the new sender's domain. Start steps need only the
+// environment; do not probe the intermediate sender's completion attributes.
 template <class Tag, class Sndr, class Env>
-using next_domain_t =
-    std::conditional_t<std::is_same_v<Tag, start_t>, start_domain_of_t<Env>, completion_domain_of_t<Sndr, Env>>;
-
-template <class Domain, class Tag, class Sndr, class Env, bool = is_identity_transform_v<Domain, Tag, Sndr, Env>>
-struct is_nothrow_transform_chain {
-    static constexpr bool value = true;
+struct transform_domain {
+    using type = detected_or_t<default_domain, completion_domain_query_t, Sndr, Env>;
 };
 
-template <class Domain, class Tag, class Sndr, class Env>
-struct is_nothrow_transform_chain<Domain, Tag, Sndr, Env, false> {
-    using next_sndr = transform_step_result_t<Domain, Tag, Sndr, Env>;
-    static constexpr bool value = is_nothrow_transform_step<Domain, Tag, Sndr, Env>() and
-                                  is_nothrow_transform_chain<next_domain_t<Tag, next_sndr, Env>, Tag, next_sndr, Env>::value;
+template <class Sndr, class Env>
+struct transform_domain<start_t, Sndr, Env> {
+    using type = remove_cvref_t<decltype(get_domain(std::declval<Env const &>()))>;
 };
 
-// Transforms until the type no longer changes. The sender has already changed type at
-// least once, so each step's result is a new prvalue, returned without being moved.
+// default_domain only delegates to the tag. Probe indeterminate_domain to check its
+// components agree, but its default fallback is not a customization either.
 template <class Domain, class Tag, class Sndr, class Env>
-constexpr auto transform_until_fixed(Sndr &&sndr, Env const &env) noexcept(
-    is_nothrow_transform_chain<Domain, Tag, Sndr, Env>::value) {
-    using next_sndr = transform_step_result_t<Domain, Tag, Sndr, Env>;
-    using next_domain = next_domain_t<Tag, next_sndr, Env>;
-    if constexpr (is_identity_transform_v<next_domain, Tag, next_sndr, Env>) {
-        return transform_step<Domain, Tag>(static_cast<Sndr &&>(sndr), env);
-    } else {
-        return transform_until_fixed<next_domain, Tag>(transform_step<Domain, Tag>(static_cast<Sndr &&>(sndr), env), env);
-    }
-}
+inline constexpr bool has_domain_transform_v = is_detected_v<own_transform_result_t, Domain, Tag, Sndr, Env>;
 
-// Returns the sender itself, not a copy, when no transformation applies.
-template <class Domain, class Tag, class Sndr, class Env>
-constexpr decltype(auto) transform_all(Sndr &&sndr, Env const &env) noexcept(
-    is_nothrow_transform_chain<Domain, Tag, Sndr, Env>::value) {
-    if constexpr (is_identity_transform_v<Domain, Tag, Sndr, Env>) {
-        return static_cast<Sndr &&>(sndr);
-    } else {
-        return transform_until_fixed<Domain, Tag>(static_cast<Sndr &&>(sndr), env);
-    }
-}
+template <class Tag, class Sndr, class Env>
+inline constexpr bool has_domain_transform_v<default_domain, Tag, Sndr, Env> = false;
 
-template <class Sndr, class Env>
-using value_transform_result_t =
-    decltype(transform_all<completion_domain_of_t<Sndr, Env>, set_value_t>(std::declval<Sndr>(), std::declval<Env const &>()));
+template <class Tag, class Sndr, class Env, class... Domains>
+inline constexpr bool has_domain_transform_v<indeterminate_domain<Domains...>, Tag, Sndr, Env> =
+    is_detected_v<own_transform_result_t, indeterminate_domain<Domains...>, Tag, Sndr, Env> and
+    is_detected_v<tag_transform_result_t, Tag, Sndr, Env>;
 
-// The common case, decided from types alone so that no transformation function needs
-// to be instantiated for it.
-template <class Sndr, class Env>
-inline constexpr bool is_identity_connect_v =
-    is_identity_transform_v<completion_domain_of_t<Sndr, Env>, set_value_t, Sndr, Env> and
-    is_identity_transform_v<start_domain_of_t<Env>, start_t, Sndr, Env>;
-
-template <class Sndr, class Env, bool = is_identity_connect_v<Sndr, Env>>
-inline constexpr bool is_nothrow_transform_v = true;
-
-template <class Sndr, class Env>
-inline constexpr bool is_nothrow_transform_v<Sndr, Env, false> =
-    is_nothrow_transform_chain<completion_domain_of_t<Sndr, Env>, set_value_t, Sndr, Env>::value and
-    is_nothrow_transform_chain<start_domain_of_t<Env>, start_t, value_transform_result_t<Sndr, Env>, Env>::value;
-
-// First the completion domain's set_value transformations, then the starting domain's
-// start transformations, for a sender at least one of them changes. A sender produced
-// by the first stage is a temporary here, so it is returned by value, never by reference.
-template <class Sndr, class Env>
-constexpr auto transform_changed_sender(Sndr &&sndr, Env const &env) noexcept(is_nothrow_transform_v<Sndr, Env>) {
-    using completion_domain = completion_domain_of_t<Sndr, Env>;
-    using start_domain = start_domain_of_t<Env>;
-    using value_result = value_transform_result_t<Sndr, Env>;
-    if constexpr (std::is_reference_v<value_result>) {
-        return transform_all<start_domain, start_t>(static_cast<Sndr &&>(sndr), env);
-    } else if constexpr (is_identity_transform_v<start_domain, start_t, value_result, Env>) {
-        return transform_until_fixed<completion_domain, set_value_t>(static_cast<Sndr &&>(sndr), env);
-    } else {
-        return transform_until_fixed<start_domain, start_t>(
-            transform_until_fixed<completion_domain, set_value_t>(static_cast<Sndr &&>(sndr), env), env);
-    }
-}
-
-// transform_sender as used by connect: the sender itself, not a copy, when no
-// transformation applies.
-template <class Sndr, class Env>
-constexpr decltype(auto) transform_sender_for_connect(Sndr &&sndr, Env const &env) noexcept(
-    is_nothrow_transform_v<Sndr, Env>) {
-    if constexpr (is_identity_connect_v<Sndr, Env>) {
-        return static_cast<Sndr &&>(sndr);
-    } else {
-        return transform_changed_sender(static_cast<Sndr &&>(sndr), env);
-    }
-}
-
-template <class Sndr, class Env, bool = is_identity_connect_v<Sndr, Env>>
-struct connected_sender {
+template <class Sndr>
+struct no_transform {
     using type = Sndr;
+    static constexpr bool identity = true;
+    static constexpr bool nothrow = true;
+    static constexpr bool borrowed = std::is_lvalue_reference_v<Sndr>;
+    static constexpr bool nothrow_public = borrowed or std::is_nothrow_constructible_v<remove_cvref_t<Sndr>, Sndr>;
+};
+
+template <class Provider, class Tag, class Sndr, class Env>
+struct transform_step;
+
+// Either no customization or a same-type result ends just the current stage.
+template <class Tag, class Sndr, class Env, bool Fixed = false>
+constexpr auto select_transform() noexcept {
+    if constexpr (not Fixed) {
+        using domain = typename transform_domain<Tag, Sndr, Env>::type;
+        if constexpr (has_domain_transform_v<domain, Tag, Sndr, Env>) {
+            return transform_step<domain, Tag, Sndr, Env>{};
+        } else if constexpr (is_detected_v<tag_transform_result_t, Tag, Sndr, Env>) {
+            return transform_step<tag_of_t<Sndr>, Tag, Sndr, Env>{};
+        } else {
+            return select_transform<Tag, Sndr, Env, true>();
+        }
+    } else if constexpr (std::is_same_v<Tag, set_value_t>) {
+        return select_transform<start_t, Sndr, Env>();
+    } else {
+        return no_transform<Sndr>{};
+    }
+}
+
+template <class Provider, class Tag, class Sndr, class Env>
+struct transform_step {
+    using result = own_transform_result_t<Provider, Tag, Sndr, Env>;
+    static constexpr bool fixed = std::is_same_v<remove_cvref_t<result>, remove_cvref_t<Sndr>>;
+    using next = decltype(select_transform<Tag, result, Env, fixed>());
+    using type = typename next::type;
+    static constexpr bool identity = false;
+
+    static constexpr bool nothrow =
+        noexcept(detail::invoke_transform<Provider, Tag>(std::declval<Sndr>(), std::declval<Env const &>())) and next::nothrow;
+
+    // Connect while all intermediate senders are alive, including when a later
+    // customization returns a reference to an earlier step's prvalue.
+    template <class Rcvr>
+    static constexpr decltype(auto) connect(Sndr &&sndr, Env const &env, Rcvr &&rcvr) noexcept(
+        nothrow and noexcept(std::declval<type>().connect(std::declval<Rcvr>()))) {
+        if constexpr (next::identity) {
+            return detail::invoke_transform<Provider, Tag>(static_cast<Sndr &&>(sndr), env)
+                .connect(static_cast<Rcvr &&>(rcvr));
+        } else {
+            return next::connect(detail::invoke_transform<Provider, Tag>(static_cast<Sndr &&>(sndr), env), env,
+                                 static_cast<Rcvr &&>(rcvr));
+        }
+    }
+
+    // Only an unbroken chain of references can return a borrowed lvalue publicly.
+    static constexpr bool borrowed = std::is_reference_v<Sndr> and next::borrowed;
+    using public_result = std::conditional_t<borrowed, type, remove_cvref_t<type>>;
+
+    static constexpr bool nothrow_public =
+        nothrow and (not std::is_reference_v<type> or borrowed or std::is_nothrow_constructible_v<public_result, type>);
+
+    static constexpr public_result apply(Sndr &&sndr, Env const &env) noexcept(nothrow_public) {
+        if constexpr (next::identity) {
+            return static_cast<public_result>(detail::invoke_transform<Provider, Tag>(static_cast<Sndr &&>(sndr), env));
+        } else {
+            return static_cast<public_result>(
+                next::apply(detail::invoke_transform<Provider, Tag>(static_cast<Sndr &&>(sndr), env), env));
+        }
+    }
 };
 
 template <class Sndr, class Env>
-struct connected_sender<Sndr, Env, false> {
-    using type = decltype(transform_changed_sender(std::declval<Sndr>(), std::declval<Env const &>()));
-};
+using sender_transform = decltype(select_transform<set_value_t, Sndr, std::remove_reference_t<Env>>());
 
-// The sender that connect actually connects: Sndr itself unless a domain transforms it.
 template <class Sndr, class Env>
-using connected_sender_t = typename connected_sender<Sndr, Env>::type;
+using connected_sender_t = typename sender_transform<Sndr, Env>::type;
 
 } // namespace detail
 
-// Applies the domains' transformations to a sender. When none applies, an rvalue sender
-// is returned as a new value, as the standard specifies; connect avoids that move.
+// With no customization, only the public API materializes an rvalue sender.
 template <class Sndr, class Env>
 constexpr decltype(auto) transform_sender(Sndr &&sndr, Env const &env) noexcept(
-    detail::is_nothrow_transform_v<Sndr, Env> and
-    (std::is_lvalue_reference_v<Sndr> or std::is_nothrow_constructible_v<detail::remove_cvref_t<Sndr>, Sndr>)) {
-    if constexpr (detail::is_identity_connect_v<Sndr, Env>) {
+    detail::sender_transform<Sndr, Env>::nothrow_public) {
+    using transform = detail::sender_transform<Sndr, Env>;
+    if constexpr (transform::identity) {
         return static_cast<Sndr>(static_cast<Sndr &&>(sndr));
     } else {
-        return detail::transform_changed_sender(static_cast<Sndr &&>(sndr), env);
+        return transform::apply(static_cast<Sndr &&>(sndr), env);
     }
 }
 

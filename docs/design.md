@@ -91,6 +91,12 @@ struct my_sender {
 
 签名依赖环境的 sender 声明 `template <class Self, class... Env> static auto get_completion_signatures() -> completion_signatures<...>;`，只有声明，供 `decltype` 使用。
 
+`transform_sender(sndr, env)` 先在完成域做 `set_value_t` 变换，再把实际结果交给启动域做 `start_t` 变换。每步优先用域的定制，否则用算法标签的定制。命中就调用一次，哪怕只把 `just(1)` 换成同型的 `just(42)`，或返回另一个对象的引用。忽略 cv/ref 后同型就结束**当前阶段**；异型则在本阶段继续，完成域随新 sender 重查，启动域由环境决定。
+
+带环境的完成签名和 `connect` 都按最终结果的类型和引用类别分派。`connect` 在中间临时量销毁前连接；公开变换只在左值输入且全程通过引用传递时才返回左值引用。`noexcept` 计入所有命中的步骤，以及公开返回值所需的复制或移动。
+
+自定义域只需定义要接管的重载，不必继承 `default_domain`。若继承或用 `using` 引入它的通用重载，库不能仅凭结果同型断定可以跳过调用，右值可能在每个阶段多移动一次。定制若要公开返回不可复制对象的借用引用，请从存活的左值开始变换。
+
 不变量（测试中由 `checked_receiver` 检查）：
 
 1. **惰性**：`start()` 之前什么都不做。
@@ -197,7 +203,7 @@ struct then_op {
 - `sync_wait` / `sync_wait_with_variant` 位于 `lexec::`，标准中在 `std::this_thread::`。
 - `sync_wait_with_variant` 把值直接构造进结果的 variant，每个值只移动一次；标准写成先 `into_variant` 再 `sync_wait`，再把 variant 移出来，要多移动两次整个 variant。返回类型、停止与错误的处理与标准相同。
 - `then` / `upon_error` / `upon_stopped` 直接调用函数对象，暂不支持成员指针；标准使用 `std::invoke`。
-- 没有 domain 变换时，`connect` 直接连接原 sender；标准的 `default_domain` 会先把右值 sender 移动成一个新值（LWG4368），这里为零拷贝省掉这次移动。公开的 `transform_sender` 仍按标准返回新值。
+- 没有域或标签定制时，`connect` 直接连接原 sender；标准的 `default_domain` 会先把右值 sender 移动成一个新值（LWG4368），这里为零拷贝省掉这次移动。公开的 `transform_sender` 仍对右值返回新值，对左值返回原引用。
 - `let_*` 和 `when_all` 对任何完成标签都报告同一个完成 domain（`let_*` 为各个第二 sender 与透传通道的公共 domain，`when_all` 为各子 sender 的公共 domain），没有信息时报告 `default_domain`；标准按完成标签分别计算。
 - `default_domain::apply_sender`，以及 `sync_wait` / `sync_wait_with_variant` 按 domain 分派，尚未实现。
 - 计数作用域的 `join()`：接收者环境没有 `get_start_scheduler` 时，在结束最后一个关联的线程上直接完成；标准此时不能连接。

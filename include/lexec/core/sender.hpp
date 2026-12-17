@@ -116,17 +116,17 @@ struct connect_t {
     template <class Sndr, class Rcvr, class Connected = detail::connected_sender_t<Sndr, env_of_t<Rcvr>>,
               class = detail::connect_member_t<Connected, Rcvr>>
     constexpr auto operator()(Sndr &&sndr, Rcvr &&rcvr) const
-        noexcept(detail::is_nothrow_transform_v<Sndr, env_of_t<Rcvr>> and
+        noexcept(detail::sender_transform<Sndr, env_of_t<Rcvr>>::nothrow and
                  noexcept(std::declval<Connected>().connect(std::declval<Rcvr>())))
             -> detail::connect_member_t<Connected, Rcvr> {
         static_assert(detail::check_connect<Sndr, detail::remove_cvref_t<Rcvr>>());
         // No transformation applies in the common case; calling connect directly keeps
         // an extra function per operation out of unoptimized builds.
-        if constexpr (detail::is_identity_connect_v<Sndr, env_of_t<Rcvr>>) {
+        using transform = detail::sender_transform<Sndr, env_of_t<Rcvr>>;
+        if constexpr (transform::identity) {
             return static_cast<Sndr &&>(sndr).connect(static_cast<Rcvr &&>(rcvr));
         } else {
-            return detail::transform_changed_sender(static_cast<Sndr &&>(sndr), lexec::get_env(rcvr))
-                .connect(static_cast<Rcvr &&>(rcvr));
+            return transform::connect(static_cast<Sndr &&>(sndr), lexec::get_env(rcvr), static_cast<Rcvr &&>(rcvr));
         }
     }
 };
