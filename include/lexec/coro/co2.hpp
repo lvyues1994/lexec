@@ -144,13 +144,19 @@ using awaited_value_t = typename awaited_value<lexec::detail::gather_signatures_
     set_value_t, completion_signatures_of_t<Sndr, awaiter_env>, type_list, type_list>>::type;
 
 // co2's noexcept probe needs a complete return type even for an unevaluated ADL
-// lookup. Diagnose multiple value signatures only when constructing the awaiter.
+// lookup. Defer signature diagnostics until the awaiter is constructed.
 template <class Sndr, class = void>
 struct sender_awaiter {
     template <class S>
     explicit sender_awaiter(S &&) {
-        static_assert(lexec::detail::dependent_false<S>,
-                      "lexec::coro: an awaited sender must have at most one value completion signature");
+        if constexpr (not is_sender_in_v<Sndr, awaiter_env>) {
+            static_assert(lexec::detail::dependent_false<S>,
+                          "lexec::coro: the sender's completion signatures cannot be computed "
+                          "in the awaiter's environment");
+        } else {
+            static_assert(lexec::detail::dependent_false<S>,
+                          "lexec::coro: an awaited sender must have at most one value completion signature");
+        }
     }
 };
 
