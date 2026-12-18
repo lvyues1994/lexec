@@ -186,7 +186,7 @@ struct then_op {
 
 `any_scheduler<AnySender, SchedulerQueries>` 只为 `SchedulerQueries` 列出的 `R(Q) noexcept` 增加静态虚表入口，不增加每个对象的存储或分配。构造时分别检查 `AnySender` 能否容纳 `schedule(sch)`、`Q{}(sch)` 是否满足上述规则。查询时直接用所持调度器的 `const` 左值调用 `Q`，不经过 `get_env()`。不能假定借用其成员的引用在调度器移动、赋值或销毁后仍有效。
 
-例如显式列出 `forward_progress_guarantee(get_forward_progress_guarantee_t) noexcept` 时，`run_loop` 调度器保留 `parallel`，`inline_scheduler` 则由查询对象回退到 `weakly_parallel`。未列出时（包括默认空列表），查询对象在擦除层就回退到 `weakly_parallel`。`schedule()` 的 sender 属性仍由 `AnySender` 的属性列表和完成调度器提供，不会附带 `SchedulerQueries`。
+例如显式列出 `forward_progress_guarantee(get_forward_progress_guarantee_t) noexcept` 时，`run_loop` 调度器保留 `parallel`，`inline_scheduler` 则由查询对象回退到 `weakly_parallel`。此查询须声明返回该枚举值，避免在 `noexcept` 的公开查询中再从代理类型转换。未列出时（包括默认空列表），查询对象在擦除层就回退到 `weakly_parallel`。`schedule()` 的 sender 属性仍由 `AnySender` 的属性列表和完成调度器提供，不会附带 `SchedulerQueries`。
 
 ## 放弃的方案
 

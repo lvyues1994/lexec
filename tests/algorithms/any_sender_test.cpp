@@ -107,6 +107,14 @@ struct answering_scheduler : lexec::inline_scheduler {
 
 using progress_query = lexec::forward_progress_guarantee(lexec::get_forward_progress_guarantee_t) noexcept;
 
+struct progress_proxy {
+    progress_proxy(lexec::forward_progress_guarantee) noexcept;
+    operator lexec::forward_progress_guarantee() const noexcept(false);
+};
+
+using proxy_queries = lexec::queries<progress_proxy(lexec::get_forward_progress_guarantee_t) noexcept>;
+static_assert(not std::is_constructible_v<lexec::any_scheduler<void_sender, proxy_queries>, lexec::inline_scheduler>);
+
 template <class R>
 using query_scheduler = lexec::any_scheduler<void_sender, lexec::queries<R(answer_t) noexcept, progress_query>>;
 

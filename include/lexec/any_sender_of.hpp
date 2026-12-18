@@ -66,6 +66,10 @@ struct query_signature<R(Query) noexcept> {
             return false;
         } else if constexpr (not is_detected_v<nothrow_query_call_t, Query, arg>) {
             return false;
+        } else if constexpr (std::is_same_v<Query, get_forward_progress_guarantee_t>) {
+            // The public CPO returns this enum from a noexcept function. Do not
+            // allow a proxy that needs a second, potentially throwing conversion.
+            return std::is_same_v<std::remove_cv_t<R>, forward_progress_guarantee>;
         } else if constexpr (std::is_lvalue_reference_v<R>) {
             // Converting pointers admits qualification and base adjustments, but
             // not conversions that would bind a reference to a temporary.
