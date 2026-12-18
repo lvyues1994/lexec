@@ -1,6 +1,7 @@
 #include "../support/test_receivers.hpp"
 #include "../support/test_senders.hpp"
 
+#include <lexec/any_sender_of.hpp>
 #include <lexec/coro/co2.hpp>
 #include <lexec/execution.hpp>
 
@@ -35,6 +36,9 @@ struct current_thread {
 };
 
 using awaiter_for_just = lexec::coro::detail::sender_awaiter<decltype(lexec::just(1))>;
+// Looking up an awaiter type must not instantiate its value storage yet.
+using alternatives = decltype(lexec::when_any(lexec::just(1), lexec::just(2.0)));
+static_assert(std::is_same_v<co2::detail::AwaiterOf<alternatives>, lexec::coro::detail::sender_awaiter<alternatives>>);
 static_assert(std::is_same_v<awaiter_for_just::value_type, int>);
 static_assert(std::is_same_v<lexec::coro::detail::sender_awaiter<decltype(lexec::just())>::value_type, void>);
 static_assert(std::is_same_v<lexec::coro::detail::sender_awaiter<decltype(lexec::just(1, 2.5))>::value_type,
@@ -49,6 +53,26 @@ auto await_value() CO2_BEG(co2::Task<int>, (), int value{};) {
     CO2_RETURN(value);
 }
 CO2_END
+
+template <class Sndr>
+auto await_int(Sndr sndr) CO2_BEG(co2::Task<int>, (sndr), int value{};) {
+    CO2_AWAIT_SET(value, std::move(sndr));
+    CO2_RETURN(value);
+}
+CO2_END
+
+namespace third_party {
+
+template <class... Tags>
+struct sender : lexec_test::value_or_stopped_sender {};
+
+// A forwarding-reference fallback would beat this overload for an rvalue.
+template <class... Tags>
+auto operator_co_await(sender<Tags...> const &) {
+    return await_value();
+}
+
+} // namespace third_party
 
 auto await_nothing() CO2_BEG(co2::Task<int>, ()) {
     CO2_AWAIT(lexec::just());
@@ -208,6 +232,27 @@ TEST_CASE("a co2 coroutine awaits a lexec sender's value") {
     CHECK(co2::syncWait(await_value()) == 42);
     CHECK(co2::syncWait(await_nothing()) == 7);
     CHECK(co2::syncWait(await_values()) == std::tuple<int, double>{1, 2.5});
+}
+
+TEST_CASE("co2 ADL finds erased, task and schedule senders") {
+    auto erased = lexec::any_sender_of<set_value_t(int)>{lexec::just(17)};
+    CHECK(co2::syncWait(await_int(std::move(erased))) == 17);
+    CHECK(co2::syncWait(await_int(lexec::coro::as_sender(await_value()))) == 42);
+
+    auto pool = co2::ThreadPool{1};
+    auto const sch = lexec::coro::scheduler{pool};
+    CHECK(co2::syncWait(hop_to(sch)) != std::this_thread::get_id());
+    auto mixed = lexec::when_all(lexec::schedule(sch), lexec::coro::as_sender(await_nothing()));
+    CHECK(co2::syncWait(await_int(std::move(mixed))) == 7);
+}
+
+TEST_CASE("co2 ADL preserves a third-party awaiter unless explicitly adapted") {
+    // The template arguments associate all four lexec namespaces with this sender.
+    using scheduler = lexec::coro::scheduler;
+    using sender = third_party::sender<decltype(lexec::just(1)), scheduler, lexec::schedule_result_t<scheduler>>;
+    auto const sndr = sender{{false, 23}};
+    CHECK(co2::syncWait(await_int(sndr)) == 42);
+    CHECK(co2::syncWait(await_int(lexec::coro::as_awaitable(sndr))) == 23);
 }
 
 TEST_CASE("an awaited sender's error is thrown into the coroutine") {

@@ -74,8 +74,8 @@ struct stop_callback : private ::co2::stop_callback<Fn> {
     using callback_type = Fn;
 
     template <class Init, std::enable_if_t<std::is_constructible_v<Fn, Init>, int> = 0>
-    explicit stop_callback(stop_token const &token, Init &&init) noexcept(std::is_nothrow_constructible_v<Fn, Init>)
-        : ::co2::stop_callback<Fn>(token.token, static_cast<Init &&>(init)) {}
+    explicit stop_callback(stop_token const &token_, Init &&init) noexcept(std::is_nothrow_constructible_v<Fn, Init>)
+        : ::co2::stop_callback<Fn>(token_.token, static_cast<Init &&>(init)) {}
 };
 
 namespace detail {
@@ -583,14 +583,60 @@ coro::scheduler detail::schedule_attrs::query(get_completion_scheduler_t<Tag>, E
 
 } // namespace lexec::coro
 
-namespace lexec::detail {
+namespace lexec {
 
-// Found by argument-dependent lookup from co2's co_await, which C++14 spells
-// operator_co_await: every sender whose type lexec defines is awaitable in a co2 coroutine.
-template <class Sndr, std::enable_if_t<is_sender_v<Sndr>, int> = 0>
-coro::detail::sender_awaiter<std::decay_t<Sndr>> operator_co_await(Sndr &&sndr) noexcept(
-    std::is_nothrow_constructible_v<std::decay_t<Sndr>, Sndr>) {
-    return coro::detail::sender_awaiter<std::decay_t<Sndr>>{static_cast<Sndr &&>(sndr)};
+// Keep the bridge independent of the algorithm, scheduler and type-erasure headers.
+template <class, class> class any_sender;
+
+namespace detail {
+
+struct inline_sender;
+struct parallel_sender;
+struct pool_sender;
+struct run_loop_sender;
+struct trampoline_sender;
+template <class, class, class...> struct basic_sender;
+template <class, class> struct any_schedule_sender;
+template <class, class> struct associate_sender;
+template <class> struct future_sender;
+template <class> struct join_sender;
+template <class> struct stop_when_sender;
+template <bool, bool, class, class, class> struct parallel_bulk_sender;
+template <bool, class, class, class> struct pool_bulk_sender;
+
+// Match the outer type, not just is_sender_v: ADL also finds us for a foreign
+// sender<decltype(lexec::just(1))>, whose own operator_co_await must win.
+template <class Sndr>
+inline constexpr bool enable_co2_adl_v =
+    is_one_of_v<Sndr, inline_sender, parallel_sender, pool_sender, run_loop_sender, trampoline_sender,
+                coro::detail::schedule_sender>;
+template <class... Ts> inline constexpr bool enable_co2_adl_v<basic_sender<Ts...>> = true;
+template <class... Ts> inline constexpr bool enable_co2_adl_v<any_sender<Ts...>> = true;
+template <class... Ts> inline constexpr bool enable_co2_adl_v<any_schedule_sender<Ts...>> = true;
+template <class... Ts> inline constexpr bool enable_co2_adl_v<associate_sender<Ts...>> = true;
+template <class T> inline constexpr bool enable_co2_adl_v<future_sender<T>> = true;
+template <class T> inline constexpr bool enable_co2_adl_v<join_sender<T>> = true;
+template <class T> inline constexpr bool enable_co2_adl_v<stop_when_sender<T>> = true;
+template <bool C, bool P, class... Ts> inline constexpr bool enable_co2_adl_v<parallel_bulk_sender<C, P, Ts...>> = true;
+template <bool C, class... Ts> inline constexpr bool enable_co2_adl_v<pool_bulk_sender<C, Ts...>> = true;
+template <class T> inline constexpr bool enable_co2_adl_v<coro::task_sender<T>> = true;
+
+template <class Sndr, std::enable_if_t<enable_co2_adl_v<remove_cvref_t<Sndr>>, int> = 0>
+auto operator_co_await(Sndr &&sndr) noexcept(std::is_nothrow_constructible_v<std::decay_t<Sndr>, Sndr>)
+    -> decltype(coro::as_awaitable(static_cast<Sndr &&>(sndr))) {
+    return coro::as_awaitable(static_cast<Sndr &&>(sndr));
 }
 
-} // namespace lexec::detail
+} // namespace detail
+
+// A sender and its template arguments can associate several of these namespaces.
+// Expose the same function in each so co2's ADL sees only one candidate.
+using detail::operator_co_await;
+namespace coro {
+using lexec::detail::operator_co_await;
+namespace detail {
+using lexec::detail::operator_co_await;
+} // namespace detail
+} // namespace coro
+
+} // namespace lexec
