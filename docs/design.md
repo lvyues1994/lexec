@@ -241,7 +241,7 @@ struct then_op {
 - **co2 的 `Scheduler` 当作 lexec 调度器**：`coro::scheduler{pool}`，排队的是嵌在操作里的帧，不分配。
 - **停止与迁移**：等待到 `set_stopped` 时，Task 通过 `return_stopped()` 停止，不再抛 `coro::stopped_error`。反向适配时，只有原生停止和 Task 已持有的旧式 `coro::stopped_error` 异常才映射成 `set_stopped`。`co2::scheduleOn` 在目标线程恢复时也是取消点。自定义 promise 要能接收 `return_stopped()`，手写包装 awaiter 应转发 `await_completion()`。
   - `co2::syncWait(task)` 现在返回 `co2::optional<T>`（`void` 对应 `co2::optional<co2::Unit>`），空表示停止。对 `Task<bool>`，先检查 `result.has_value()`，再读 `*result`；直接判断 `result` 测的是有没有值。要在协程里区分三种结果，可用 `co2::asResult`。
-- **与 co2 的耦合**：手写帧依赖 `co2::detail::FrameHeader` 的布局和 `FrameState::suspended`。开发构建在 [tests/CMakeLists.txt](../tests/CMakeLists.txt) 中固定 [co2 `94abaa2`](https://github.com/lvyues1994/coro/commit/94abaa2ed0a8b98fd0dc4efb950a9fbd5bc3c8e4)。自行提供头文件或设置 `FETCHCONTENT_SOURCE_DIR_CO2` 时，也要使用包含 [co2 PR #2](https://github.com/lvyues1994/coro/pull/2) 修复的兼容版本，并重新编译使用桥的代码。
+- **与 co2 的耦合**：手写帧依赖 `co2::detail::FrameHeader` 的布局和 `FrameState::suspended`。开发构建在 [tests/CMakeLists.txt](../tests/CMakeLists.txt) 中固定 [co2 `d83555c`](https://github.com/lvyues1994/coro/commit/d83555cca7adf3455ad82edcb01eb5e0a9f8dddc)。自行提供头文件或设置 `FETCHCONTENT_SOURCE_DIR_CO2` 时，也要使用包含[停止回调登记修复](https://github.com/lvyues1994/coro/pull/2)的兼容版本；Clang 12 还需要[挂起点兼容修复](https://github.com/lvyues1994/coro/pull/3)。更新后请重新编译使用桥的代码。
   - **跨线程停止**：旧版 `fe59e19` 在登记回调解锁后才写入 `registered`，可能与另一线程在回调中同步完成并销毁操作时的读取竞争。修复后，`stop_callback` 先置位再登记，登记成功后不再访问该节点。
 - **与 C++26 的差异**：co2 用 `await_completion()` 和 `return_stopped()`，不是 `unhandled_stopped()`；awaiter 超出 co2 的内联槽（例如 MSVC 上 `exception_ptr` 为两个指针宽）时，co2 会为它分配一次。
 
