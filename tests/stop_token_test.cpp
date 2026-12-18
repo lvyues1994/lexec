@@ -137,7 +137,7 @@ TEST_CASE("stop handoff: the last pending callback can be removed while an outer
     }
     pending.reset();
     source.emplace();
-    pending.emplace(source->get_token(), count_calls{&calls});
+    auto const replacement = counting_callback{source->get_token(), count_calls{&calls}};
     phase.store(2, std::memory_order_relaxed);
     requester.join();
 

@@ -23,7 +23,7 @@ TEST_CASE("any_sender_of connects directly") {
 TEST_CASE("an erased scheduler's sender connects before a scheduler trait check") {
     using sender = lexec::any_sender_of<lexec::set_value_t(), lexec::set_stopped_t()>;
     using receiver = lexec_test::checked_receiver<lexec::set_value_t(), lexec::set_stopped_t()>;
-    lexec::any_scheduler<sender> scheduler = lexec::inline_scheduler{};
+    lexec::any_scheduler<sender> scheduler = lexec::trampoline_scheduler{};
     auto log = lexec_test::completion_log{};
     auto op = lexec::connect(lexec::schedule(scheduler), receiver{&log});
     lexec::start(op);
