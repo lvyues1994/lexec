@@ -15,7 +15,7 @@ namespace detail {
 
 template <class Sndr, class Env>
 using completion_domain_query_t =
-    remove_cvref_t<decltype(get_completion_domain<>(get_env(std::declval<Sndr>()), std::declval<Env const &>()))>;
+    remove_cvref_t<decltype(get_completion_domain<>(get_env(std::declval<Sndr>()), std::declval<Env>()))>;
 
 // Completion steps follow the new sender's domain. Start steps need only the
 // environment; do not probe the intermediate sender's completion attributes.
@@ -116,7 +116,7 @@ struct transform_step {
 };
 
 template <class Sndr, class Env>
-using sender_transform = decltype(select_transform<set_value_t, Sndr, std::remove_reference_t<Env>>());
+using sender_transform = decltype(select_transform<set_value_t, Sndr, stored_env_t<Env>>());
 
 template <class Sndr, class Env>
 using connected_sender_t = typename sender_transform<Sndr, Env>::type;
@@ -125,7 +125,7 @@ using connected_sender_t = typename sender_transform<Sndr, Env>::type;
 
 // With no customization, only the public API materializes an rvalue sender.
 template <class Sndr, class Env>
-constexpr decltype(auto) transform_sender(Sndr &&sndr, Env const &env) noexcept(
+constexpr decltype(auto) transform_sender(Sndr &&sndr, Env &&env) noexcept(
     detail::sender_transform<Sndr, Env>::nothrow_public) {
     using transform = detail::sender_transform<Sndr, Env>;
     if constexpr (transform::identity) {

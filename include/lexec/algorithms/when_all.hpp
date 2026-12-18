@@ -275,7 +275,7 @@ struct when_all_state<Sndr, Rcvr, std::index_sequence<Is...>> {
 template <class... Children>
 struct when_all_attrs {
     template <class Tag, class Env>
-    constexpr auto query(get_completion_domain_t<Tag>, Env const &) const noexcept
+    constexpr auto query(get_completion_domain_t<Tag>, Env &&) const noexcept
         -> known_domain_t<common_domain_t<typename completion_domain_or_unknown<
             env_of_t<Children const &>, void, when_all_child_env_t<Env>>::type...>> {
         return {};

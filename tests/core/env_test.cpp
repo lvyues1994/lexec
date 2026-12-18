@@ -75,11 +75,11 @@ int run(Sndr const &sndr, Source const source) {
 }
 
 // Only the exact environment used to connect the predecessor exposes the scheduler.
-template <class Env>
+template <class Env, class Scheduler = lexec::inline_scheduler>
 struct scheduled_just : decltype(lexec::just()) {
     struct attrs {
-        lexec::inline_scheduler query(lexec::get_completion_scheduler_t<lexec::set_value_t>,
-                                      lexec::detail::fwd_env_t<Env> const &) const noexcept {
+        Scheduler query(lexec::get_completion_scheduler_t<lexec::set_value_t>,
+                        lexec::detail::fwd_env_t<Env> const &) const noexcept {
             return {};
         }
     };
@@ -121,6 +121,29 @@ TEST_CASE("let keeps the env category") {
             return lexec::when_all(lexec::read_env(lexec::get_scheduler), lexec::read_env(forwarded_query_t{})) |
                    lexec::then([](lexec::inline_scheduler, int const v) noexcept { return v; });
         });
+        CHECK(run(sndr, source) == 42);
+    };
+    auto const pinned = pinned_env{};
+    check([&]() noexcept -> pinned_env const & { return pinned; });
+    check([]() noexcept { return pinned_env{}; });
+}
+
+struct then_domain {
+    template <class Sndr, class Env, std::enable_if_t<std::is_same_v<lexec::tag_of_t<Sndr>, lexec::then_t>, int> = 0>
+    auto transform_sender(lexec::set_value_t, Sndr &&, Env const &) const noexcept {
+        return lexec::just(42);
+    }
+};
+
+struct then_scheduler : lexec::inline_scheduler {
+    then_domain query(lexec::get_domain_t) const noexcept { return {}; }
+};
+
+TEST_CASE("let uses the connected environment category to select the completion domain") {
+    auto const check = [](auto source) {
+        auto const sndr = scheduled_just<decltype(source()), then_scheduler>{} |
+                          lexec::let_value([]() noexcept { return lexec::just(1); }) |
+                          lexec::then([](int v) noexcept { return v; });
         CHECK(run(sndr, source) == 42);
     };
     auto const pinned = pinned_env{};

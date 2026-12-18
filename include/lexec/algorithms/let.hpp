@@ -50,7 +50,7 @@ constexpr auto make_let_env([[maybe_unused]] Attrs const &attrs, [[maybe_unused]
         using scheduler = completion_scheduler_result_t<SetTag, Attrs, FwdEnv...>;
         return sched_env<scheduler>{get_completion_scheduler<SetTag>(attrs, rcvr_env...)};
     } else if constexpr (is_detected_v<completion_domain_type_t, SetTag, Attrs, FwdEnv...>) {
-        return prop{get_domain, get_completion_domain<SetTag>(attrs, rcvr_env...)};
+        return prop{get_domain, completion_domain_type_t<SetTag, Attrs, FwdEnv...>{}};
     } else {
         return env<>{};
     }
@@ -184,7 +184,7 @@ struct let_completion_domain<SetTag, Tag, Fn, Child, Env, std::void_t<completion
 template <class SetTag, class Fn, class Child>
 struct let_attrs {
     template <class Tag, class Env, std::enable_if_t<is_completion_tag_v<Tag>, int> = 0>
-    constexpr auto query(get_completion_domain_t<Tag>, Env const &) const noexcept ->
+    constexpr auto query(get_completion_domain_t<Tag>, Env &&) const noexcept ->
         typename let_completion_domain<SetTag, Tag, Fn, Child, Env>::type {
         return {};
     }

@@ -138,7 +138,7 @@ constexpr auto find_scheduler_domain() noexcept {
     if constexpr (is_detected_v<completion_scheduler_result_t, Tag, Attrs, Envs...>) {
         using scheduler = completion_scheduler_result_t<Tag, Attrs, Envs...>;
         if constexpr (has_try_query_v<scheduler, get_completion_domain_t<set_value_t>, Envs const &...>) {
-            return type_identity<try_query_result_t<get_completion_domain_t<set_value_t>, scheduler, Envs...>>{};
+            return type_identity<try_query_result_t<get_completion_domain_t<set_value_t>, scheduler, Envs const &...>>{};
         } else {
             return domain_not_found<Tag>{};
         }
@@ -149,8 +149,10 @@ constexpr auto find_scheduler_domain() noexcept {
 
 template <class Tag, class Attrs, class... Envs>
 constexpr auto find_completion_domain() noexcept {
-    if constexpr (has_try_query_v<Attrs, get_completion_domain_t<Tag>, Envs const &...>) {
-        return type_identity<try_query_result_t<get_completion_domain_t<Tag>, Attrs, Envs...>>{};
+    // Preserve borrowed vs. owned when an adaptor computes its children's
+    // environments. This is type-only; the query never consumes an environment.
+    if constexpr (has_try_query_v<Attrs, get_completion_domain_t<Tag>, stored_env_t<Envs> const &&...>) {
+        return type_identity<try_query_result_t<get_completion_domain_t<Tag>, Attrs, stored_env_t<Envs> const &&...>>{};
     } else if constexpr (std::is_void_v<Tag>) {
         return find_completion_domain<set_value_t, Attrs, Envs...>();
     } else if constexpr (not std::is_same_v<decltype(find_scheduler_domain<Tag, Attrs, Envs...>()), domain_not_found<Tag>>) {
@@ -203,7 +205,7 @@ struct get_completion_domain_t {
                   "get_completion_domain requires a completion tag or no tag");
 
     template <class Attrs, class... Envs, class Domain = detail::completion_domain_type_t<Tag, Attrs, Envs...>>
-    constexpr Domain operator()(Attrs const &, Envs const &...) const noexcept {
+    constexpr Domain operator()(Attrs const &, Envs &&...) const noexcept {
         static_assert(sizeof...(Envs) <= 1, "get_completion_domain accepts at most one environment");
         return Domain{};
     }
