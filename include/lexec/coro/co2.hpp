@@ -439,12 +439,19 @@ private:
             return;
         }
         if (completion.hasError()) {
+            auto const &error = completion.error();
+            auto exception = error.exception();
+            if (not exception) {
+                // A stopped_error thrown by the code's message() is not a legacy stop.
+                lexec::set_error(static_cast<Rcvr &&>(self.rcvr), lexec::detail::as_exception_ptr(error.code()));
+                return;
+            }
             try {
-                completion.error().raise();
+                std::rethrow_exception(exception);
             } catch (stopped_error const &) {
                 lexec::set_stopped(static_cast<Rcvr &&>(self.rcvr));
             } catch (...) {
-                lexec::set_error(static_cast<Rcvr &&>(self.rcvr), std::current_exception());
+                lexec::set_error(static_cast<Rcvr &&>(self.rcvr), static_cast<std::exception_ptr &&>(exception));
             }
             return;
         }

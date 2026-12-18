@@ -109,6 +109,11 @@ struct throwing_category final : std::error_category {
     std::string message(int) const override { throw std::logic_error{"message"}; }
 };
 
+struct stopped_message_category final : std::error_category {
+    char const *name() const noexcept override { return "stopped_message"; }
+    std::string message(int) const override { throw lexec::coro::stopped_error{}; }
+};
+
 struct ref_error_sender {
     struct error {
         error() = default;
@@ -157,8 +162,11 @@ auto native_hop(co2::Scheduler &sch) CO2_BEG(co2::Task<int>, (sch)) {
 }
 CO2_END
 
-auto native_error() CO2_BEG(co2::Task<>, ()) {
-    CO2_AWAIT(co2::just_error(std::make_error_code(std::errc::operation_canceled)));
+auto native_error(std::error_code code, co2::Scheduler *sch = nullptr) CO2_BEG(co2::Task<>, (code, sch)) {
+    if (sch) {
+        CO2_AWAIT(co2::scheduleOn(*sch));
+    }
+    CO2_AWAIT(co2::just_error(code));
 }
 CO2_END
 
@@ -384,9 +392,33 @@ TEST_CASE("a native co2 cancellation point stops its sender exactly once") {
 }
 
 TEST_CASE("co2 error codes remain errors and legacy stopped_error still means stopped") {
-    CHECK_THROWS_AS(lexec::sync_wait(lexec::coro::as_sender(native_error())), std::system_error);
+    auto const code = std::make_error_code(std::errc::operation_canceled);
+    CHECK_THROWS_AS(lexec::sync_wait(lexec::coro::as_sender(native_error(code))), std::system_error);
     auto legacy = await_error(lexec::just_error(lexec::coro::stopped_error{}));
     CHECK_FALSE(lexec::sync_wait(lexec::coro::as_sender(std::move(legacy))).has_value());
+}
+
+TEST_CASE("a stopped_error from a native co2 error code's message stays on the error channel") {
+    auto const category = stopped_message_category{};
+    auto const code = std::error_code{1, category};
+    auto executor = co2::ManualExecutor{};
+    auto log = lexec_test::completion_log{};
+    lexec_test::start_destroyed_on_completion(lexec::coro::as_sender(native_error(code, &executor)), log);
+    CHECK(log.total() == 0);
+    REQUIRE(executor.runOne());
+    CHECK(log.error_count == 1);
+    CHECK(log.stopped_count == 0);
+    CHECK(log.total() == 1);
+
+    // Some standard libraries may defer formatting the message.
+    auto const run = [code] { lexec::sync_wait(lexec::coro::as_sender(native_error(code))); };
+    try {
+        static_cast<void>(std::system_error{code});
+    } catch (lexec::coro::stopped_error const &) {
+        CHECK_THROWS_AS(run(), lexec::coro::stopped_error);
+        return;
+    }
+    CHECK_THROWS_AS(run(), std::system_error);
 }
 
 TEST_CASE("a lexec stop request reaches a co2 Task run as a sender") {

@@ -235,9 +235,10 @@ struct then_op {
 - **co2 的 `Task` 当作 sender**：`coro::as_sender(task)`。Task 最终转移到 op state 内嵌的手写 co2 帧，不另分配续体。
   - `connect` 不建停止源。`start` 时，接收者的 `coro::stop_token` 直接传给 Task。对其他 token，静态不可停止或 `stop_possible()` 为假时传空 token；否则构造 co2 `stop_source`（分配一次）并注册转发回调，已请求的停止也会在 Task 启动前传入。
   - `start` 只捕获准备停止桥时的异常。若分配或注册失败，按构造的逆序清理（先回调，后停止源），只销毁已构造的对象并清除存活标记，再发送一次 `set_error(std::exception_ptr)`，立即返回。Task 仍停在初始挂起点，随操作析构回收。
-  - 准备成功后才在捕获范围外调用 `TaskAccess::start`，它可能同步转移到手写帧。完成时先注销回调。`TaskAccess::completionOf` 会取走错误或停止；只有成功才调用 `takeResult`。Task 的错误码按 `system_error` 转交给 `set_error(exception_ptr)`。任何完成通知都可能立即销毁操作，发送后不再访问它。
+  - 准备成功后才在捕获范围外调用 `TaskAccess::start`，它可能同步转移到手写帧。完成时先注销回调。`TaskAccess::completionOf` 会取走错误或停止；只有成功才调用 `takeResult`。任何完成通知都可能立即销毁操作，发送后不再访问它。
+  - Task 的原生 `error_code` 由 `lexec::detail::as_exception_ptr` 转成 `system_error`，转换失败时则保留转换异常。两者都走 `set_error(std::exception_ptr)`，即使 `error_category::message()` 抛出 `coro::stopped_error` 也不例外。
 - **co2 的 `Scheduler` 当作 lexec 调度器**：`coro::scheduler{pool}`，排队的是嵌在操作里的帧，不分配。
-- **停止与迁移**：等待到 `set_stopped` 时，Task 通过 `return_stopped()` 停止，不再抛 `coro::stopped_error`。反向适配时，原生停止和旧代码抛出的 `coro::stopped_error` 都映射成 `set_stopped`。`co2::scheduleOn` 在目标线程恢复时也是取消点。自定义 promise 要能接收 `return_stopped()`，手写包装 awaiter 应转发 `await_completion()`。
+- **停止与迁移**：等待到 `set_stopped` 时，Task 通过 `return_stopped()` 停止，不再抛 `coro::stopped_error`。反向适配时，只有原生停止和 Task 已持有的旧式 `coro::stopped_error` 异常才映射成 `set_stopped`。`co2::scheduleOn` 在目标线程恢复时也是取消点。自定义 promise 要能接收 `return_stopped()`，手写包装 awaiter 应转发 `await_completion()`。
   - `co2::syncWait(task)` 现在返回 `co2::optional<T>`（`void` 对应 `co2::optional<co2::Unit>`），空表示停止。对 `Task<bool>`，先检查 `result.has_value()`，再读 `*result`；直接判断 `result` 测的是有没有值。要在协程里区分三种结果，可用 `co2::asResult`。
 - **与 co2 的耦合**：手写帧依赖 `co2::detail::FrameHeader` 的布局和 `FrameState::suspended`。开发构建在 [tests/CMakeLists.txt](../tests/CMakeLists.txt) 中固定提交。自行提供头文件或设置 `FETCHCONTENT_SOURCE_DIR_CO2` 时也要更新 co2，并重新编译使用桥的代码。
   - **已知限制**：[co2 `fe59e19` 的回调登记](https://github.com/lvyues1994/coro/blob/fe59e19304cca91740f55cd48e44ebcbfae7a639/include/co2/stop_token.hpp#L328) 在解锁后才写入 `registered`。另一线程可在停止回调中同步完成并销毁操作，与这次写入竞争。上游修复前，这类用法需要额外同步，确保回调构造完成先于跨线程停止请求。
