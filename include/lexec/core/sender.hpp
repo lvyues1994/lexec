@@ -93,6 +93,11 @@ namespace detail {
 template <class Sndr, class Rcvr>
 using connect_member_t = decltype(std::declval<Sndr>().connect(std::declval<Rcvr>()));
 
+// Framework senders can reject missing child connections before probing the
+// member's exception specification. Only probe the selected sender category.
+template <class Sndr, class Rcvr, class = remove_cvref_t<Sndr>>
+inline constexpr bool can_connect_children_v = true;
+
 template <class Sndr, class Rcvr>
 constexpr bool check_connect() noexcept {
     if constexpr (not is_receiver_v<Rcvr>) {
@@ -114,6 +119,7 @@ constexpr bool check_connect() noexcept {
 
 struct connect_t {
     template <class Sndr, class Rcvr, class Connected = detail::connected_sender_t<Sndr, env_of_t<Rcvr>>,
+              std::enable_if_t<detail::can_connect_children_v<Connected, Rcvr>, int> = 0,
               class = detail::connect_member_t<Connected, Rcvr>>
     constexpr auto operator()(Sndr &&sndr, Rcvr &&rcvr) const
         noexcept(detail::sender_transform<Sndr, env_of_t<Rcvr>>::nothrow and
@@ -143,8 +149,8 @@ inline constexpr bool is_sender_to_impl_v = false;
 
 template <class Sndr, class Rcvr>
 inline constexpr bool is_sender_to_impl_v<true, Sndr, Rcvr> =
-    is_receiver_of_v<Rcvr, completion_signatures_of_t<Sndr, env_of_t<Rcvr>>> and
-    is_detected_v<connect_result_t, Sndr, Rcvr>;
+    std::conditional_t<is_receiver_of_v<Rcvr, completion_signatures_of_t<Sndr, env_of_t<Rcvr>>>,
+                       detector<void, connect_result_t, Sndr, Rcvr>, std::false_type>::value;
 
 } // namespace detail
 

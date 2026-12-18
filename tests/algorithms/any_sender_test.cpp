@@ -16,6 +16,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -415,6 +416,17 @@ TEST_CASE("an erased receiver's queries reach the erased sender") {
     lexec::any_sender<answering_receiver> reader = lexec::read_env(answer);
     auto const result = lexec::sync_wait(lexec::write_env(std::move(reader), lexec::prop{answer, 42}));
     CHECK(std::get<0>(*result) == 42);
+}
+
+TEST_CASE("an unrelated erasure candidate does not prevent selecting the original sender") {
+    using queries = lexec::queries<lexec::inline_scheduler(lexec::get_start_scheduler_t) noexcept>;
+    using reader = lexec::any_sender<lexec::any_receiver<completion_signatures<set_value_t(int)>, queries>>;
+    auto wrapped = reader{lexec::just(1)} | lexec::then(add_one{});
+    using wrapped_type = decltype(wrapped);
+    // Even matching completions cannot make up for a missing start scheduler.
+    static_assert(not std::is_constructible_v<int_sender, wrapped_type>);
+    auto selected = std::variant<void_sender, wrapped_type>{std::move(wrapped)};
+    CHECK(selected.index() == 1);
 }
 
 TEST_CASE("an erased value query can return a small scheduler by value") {
