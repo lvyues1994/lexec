@@ -13,6 +13,8 @@
 #include <lexec/stop_token.hpp>
 
 #include <cstddef>
+#include <exception>
+#include <limits>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -31,8 +33,8 @@
 //       = pool.get_scheduler();
 //
 // The erased sender sees an environment with the listed queries and get_stop_token, which
-// is an inplace_stop_token. A small sender is stored inline; connecting always allocates the
-// erased operation, whose type only the erased sender knows.
+// is an inplace_stop_token. A small sender is stored inline. Connecting allocates the erased
+// operation with the receiver's allocator, if present, even when it isn't a listed query.
 
 namespace lexec {
 
@@ -205,18 +207,99 @@ inline constexpr bool erasable_sender_v = is_sender_to_v<Sndr, receiver_ref<Sigs
 
 // ---- the erased operation ----
 
-struct erased_operation {
-    virtual void start() noexcept = 0;
-    virtual ~erased_operation() = default;
+struct operation_vtable {
+    std::size_t size;
+    std::size_t alignment;
+    void (*start)(void *) noexcept;
+    void (*destroy)(void *) noexcept;
+
+    std::size_t padded_size(std::size_t const limit) const {
+        if (size > limit or alignment - 1 > limit - size) {
+#if LEXEC_HAS_EXCEPTIONS
+            throw std::bad_array_new_length{};
+#else
+            std::terminate();
+#endif
+        }
+        return size + (alignment - 1);
+    }
+
+    void *aligned_address(void *ptr, std::size_t space) const noexcept {
+        return std::align(alignment, size, ptr, space);
+    }
 };
 
-template <class Sndr, class Ref>
-struct concrete_operation final : erased_operation {
-    concrete_operation(Sndr &&sndr, Ref const ref) : op(lexec::connect(static_cast<Sndr &&>(sndr), ref)) {}
+// Own only the allocation. If connect throws, this member releases the block
+// without trying to destroy an operation that was never constructed.
+template <class Rcvr, bool = is_callable_v<get_allocator_t, env_of_t<Rcvr>>>
+struct operation_storage {
+    using allocator = remove_cvref_t<call_result_t<get_allocator_t, env_of_t<Rcvr>>>;
+    using traits = typename std::allocator_traits<allocator>::template rebind_traits<std::byte>;
+    using size_type = typename traits::size_type;
 
-    void start() noexcept override { lexec::start(op); }
+    operation_storage(operation_vtable const &table_, Rcvr const &rcvr)
+        : table(table_), env(lexec::get_env(rcvr)), alloc(lexec::get_allocator(env)),
+          count(static_cast<size_type>(table.padded_size(traits::max_size(alloc)))),
+          block(traits::allocate(alloc, count)), data(table.aligned_address(address(block), count)) {}
 
-    connect_result_t<Sndr, Ref> op;
+    operation_storage(operation_storage &&) = delete;
+    ~operation_storage() { traits::deallocate(alloc, block, count); }
+
+    operation_vtable const &table;
+    // An allocator can refer to a resource owned by the environment itself.
+    stored_env_t<env_of_t<Rcvr>> env;
+    typename traits::allocator_type alloc;
+    size_type const count;
+    typename traits::pointer const block;
+    void *const data;
+
+private:
+    // C++17 has no std::to_address. Do not dereference uninitialized storage.
+    template <class Ptr>
+    static std::byte *address(Ptr const &p) noexcept {
+        if constexpr (std::is_pointer_v<Ptr>) {
+            return p;
+        } else {
+            return address(p.operator->());
+        }
+    }
+
+};
+
+// With aligned new, the default path only needs the table and object address.
+template <class Rcvr>
+struct operation_storage<Rcvr, false> {
+    operation_storage(operation_storage &&) = delete;
+    operation_vtable const &table;
+
+#if defined(__cpp_aligned_new)
+    operation_storage(operation_vtable const &table_, Rcvr const &)
+        : table(table_), data(over_aligned() ? ::operator new(table.size, std::align_val_t{table.alignment})
+                                            : ::operator new(table.size)) {}
+
+    ~operation_storage() {
+        if (over_aligned()) {
+            ::operator delete(data, std::align_val_t{table.alignment});
+        } else {
+            ::operator delete(data);
+        }
+    }
+
+    void *const data;
+
+private:
+    bool over_aligned() const noexcept { return table.alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__; }
+#else
+    operation_storage(operation_vtable const &table_, Rcvr const &)
+        : table(table_), bytes(table.padded_size((std::numeric_limits<std::size_t>::max)())),
+          block(::operator new(bytes)), data(table.aligned_address(block, bytes)) {}
+
+    ~operation_storage() { ::operator delete(block); }
+
+    std::size_t const bytes;
+    void *const block;
+    void *const data;
+#endif
 };
 
 // The receiver's stop token as an inplace_stop_token: itself, none, or one of a source
@@ -341,7 +424,8 @@ template <class Sigs, class Queries, class... SQs>
 struct sender_vtable<Sigs, Queries, queries<SQs...>> : query_entry<SQs>... {
     void (*move)(erased_storage &, erased_storage &) noexcept;
     void (*destroy)(erased_storage &) noexcept;
-    erased_operation *(*connect)(erased_storage &, receiver_ref<Sigs, Queries>);
+    void (*connect)(erased_storage &, receiver_ref<Sigs, Queries>, void *);
+    operation_vtable operation;
 };
 
 // Answers the sender's own queries through the erased sender's vtable.
@@ -357,19 +441,27 @@ struct sender_vtable_for;
 
 template <class Sigs, class Queries, class... SQs, class Sndr>
 struct sender_vtable_for<Sigs, Queries, queries<SQs...>, Sndr> {
+    using ref = receiver_ref<Sigs, Queries>;
+    using operation = connect_result_t<Sndr, ref>;
+
     template <class Sig>
     static typename query_signature<Sig>::result query(void const *const storage) noexcept {
         auto const target = sender_attrs_target<Sndr>{erased_storage::get<Sndr>(*static_cast<erased_storage const *>(storage))};
         return query_entry<Sig>::template call<sender_attrs_target<Sndr>>(&target);
     }
 
-    static erased_operation *connect(erased_storage &storage, receiver_ref<Sigs, Queries> const ref) {
-        using operation = concrete_operation<Sndr, receiver_ref<Sigs, Queries>>;
-        return new operation(static_cast<Sndr &&>(*erased_storage::get<Sndr>(storage)), ref);
+    static void connect(erased_storage &storage, ref rcvr, void *const data) {
+        ::new (data) operation(lexec::connect(static_cast<Sndr &&>(*erased_storage::get<Sndr>(storage)),
+                                             static_cast<ref &&>(rcvr)));
     }
 
+    static operation *get(void *const data) noexcept { return std::launder(static_cast<operation *>(data)); }
+    static void start(void *const data) noexcept { lexec::start(*get(data)); }
+    static void destroy(void *const data) noexcept { std::destroy_at(get(data)); }
+
     static constexpr sender_vtable<Sigs, Queries, queries<SQs...>> value{
-        {&query<SQs>}..., &erased_storage::move<Sndr>, &erased_storage::destroy<Sndr>, &connect};
+        {&query<SQs>}..., &erased_storage::move<Sndr>, &erased_storage::destroy<Sndr>, &connect,
+        {sizeof(operation), alignof(operation), &start, &destroy}};
 };
 
 template <class Sigs, class Queries, class Rcvr>
@@ -380,16 +472,18 @@ struct any_operation {
 
     template <class Vtable>
     any_operation(Vtable const *const sender, erased_storage &storage, Rcvr &&rcvr_)
-        : rcvr(static_cast<Rcvr &&>(rcvr_)),
-          inner(sender->connect(storage, ref{&receiver_vtable_for<Sigs, Queries, any_operation>, this})) {}
+        : rcvr(static_cast<Rcvr &&>(rcvr_)), inner(sender->operation, rcvr) {
+        sender->connect(storage, ref{&receiver_vtable_for<Sigs, Queries, any_operation>, this}, inner.data);
+    }
 
     any_operation(any_operation &&) = delete;
+    ~any_operation() { inner.table.destroy(inner.data); }
 
     void start() & noexcept {
         if constexpr (not stop_adapter<token_type>::passes_through) {
             stop.attach(lexec::get_stop_token(lexec::get_env(rcvr)));
         }
-        inner->start();
+        inner.table.start(inner.data);
     }
 
     template <class Tag, class... Args>
@@ -408,9 +502,9 @@ struct any_operation {
         }
     }
 
-    Rcvr rcvr;
-    stop_adapter<token_type> stop;
-    std::unique_ptr<erased_operation> inner;
+    LEXEC_NO_UNIQUE_ADDRESS Rcvr rcvr;
+    LEXEC_NO_UNIQUE_ADDRESS stop_adapter<token_type> stop;
+    operation_storage<Rcvr> inner;
 };
 
 template <class Sigs, class Queries, class SenderQueries>

@@ -162,10 +162,12 @@ struct then_op {
 - 用户函数为 `noexcept` 时，不生成 try/catch，不加异常签名，下游不实例化错误路径。
 - 调度器队列是侵入式的：`schedule` 的 op state 本身就是队列节点（一个 `next` 指针加一个函数指针），入队不分配。
 
-必须分配的地方只有以下几处，分配器都取自 `get_allocator(env)`：
+以下操作需要分配存储：
 
-- `spawn` / `spawn_future`：op 的生命周期脱离调用者的栈；
-- `any_sender_of`：类型擦除。不超过 4 个指针且移动不抛异常的 sender 内联保存，构造时不分配；`connect` 时被擦除 sender 的操作类型只有它自己知道，因此分配一次。
+- `spawn` / `spawn_future`：op 的生命周期脱离调用者的栈，依次选用传入环境的分配器、sender 属性的分配器、`std::allocator`。
+- `any_sender`（含 `any_sender_of` 和 `any_scheduler` 的调度 sender）：每层擦除在 `connect` 时为真实子操作分配一次。直接查询接收者环境的 `get_allocator`，无需列入擦除查询，也不会因此向子操作公开。没有该查询时用全局 `operator new`，不查 sender 属性。
+
+擦除虚表给出子操作的大小、对齐和原位构造、启动、析构入口。分配器须能重绑到 `std::byte`；计入对齐余量后长度溢出或超过 `max_size` 时抛 `std::bad_array_new_length`，禁异常时终止。分配时借用左值环境、原位持有值环境。先析构子操作，再用同一分配器和原始指针、长度释放；构造失败只回收已分配的块。外部资源须存活到释放，并允许在销毁操作的线程上释放。
 
 线程池上的 `bulk` 不在此列：作业描述符就在 op state 里，见阶段 4。
 
@@ -333,7 +335,7 @@ lexec/
   - `any_sender_of`（`lexec/any_sender_of.hpp`，不在 `execution.hpp` 里），形状与 stdexec 的新接口相同：`any_receiver<Sigs, queries<R(Q) noexcept...>>` 描述擦除后的接收者，`any_sender<AnyReceiver, SenderQueries>` 是擦除后的 sender，`any_scheduler<AnySender, SchedulerQueries>` 是擦除后的调度器，`any_sender_of<Sigs...>` 是只有完成签名的简写：
     - `any_sender` 不可复制，移动不抛异常。转换构造先排除自身类型，再判断源类型是否为 sender，最后依次检查它在擦除环境中的实际完成签名是否都已声明、属性是否满足[擦除查询的借用期限](#擦除查询的借用期限)。这样首次 `connect` 时，domain 查询移动构造的 `noexcept` 就不会递归触发同一查询；
     - 擦除后的接收者是一个指针加一张静态 vtable，环境只回答列出的查询和 `get_stop_token`（`inplace_stop_token`）；接收者的 token 是 `inplace_stop_token` 时直接传递，不可停止时给空 token，否则由操作里的 stop source 转发；
-    - 不超过 4 个指针、nothrow 可移动的 sender 内联存放，否则放在堆上；connect 总要分配一次，因为操作的类型只有被擦除的 sender 知道；
+    - 构造时，不超过 4 个指针、对齐不超过 `std::max_align_t` 且移动不抛异常的 sender 内联存放，否则用 `new`；此时还没有接收者环境；
     - `any_scheduler` 同样内联存放调度器，`schedule()` 的 sender 在属性里报告这个 `any_scheduler` 为完成调度器；两个 `any_scheduler` 相等，当且仅当所持调度器类型相同且相等；
   - `when_any`，语义与 stdexec 相同：第一个完成的子 sender 胜出，不论哪个通道；它的结果衰变后存入 op state，其余子 sender 被请求停止，全部结束后才把结果交给接收者，接收者此时已请求停止则改为 set_stopped。完成签名是各子 sender 签名衰变后的并集加上 set_stopped，存储结果可能抛异常时再加 `set_error_t(std::exception_ptr)`；环境与 stop source 的转发和 `when_all` 共用；
   - `sync_wait_with_variant`：阶段 1 漏掉了，这时补上，与 `sync_wait` 共用等待和存储结果的实现；

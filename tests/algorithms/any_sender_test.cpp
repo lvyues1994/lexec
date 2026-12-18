@@ -7,8 +7,10 @@
 #include <doctest/doctest.h>
 
 #include <array>
+#include <cstddef>
 #include <exception>
 #include <memory>
+#include <new>
 #include <ostream>
 #include <stdexcept>
 #include <thread>
@@ -164,6 +166,176 @@ wrapped_callback<Fn>::wrapped_callback(wrapped_token const &token, Init &&init) 
 
 static_assert(lexec::is_stoppable_token_v<wrapped_token>);
 
+// Leave exactly one possible address for the aligned operation, distinct
+// from the pointer that must be returned to the allocator.
+struct arena {
+    alignas(128) std::byte storage[256];
+    std::size_t limit = sizeof(storage) - 1;
+    std::size_t bytes = 0;
+    bool exhausted = false;
+    bool fail_connect = false;
+    int allocations = 0;
+    int releases = 0;
+    bool matched = false;
+    int environments = 0;
+    int constructions = 0;
+    int destructions = 0;
+    bool destroyed_while_live = false;
+    void *started = nullptr;
+};
+
+template <class T>
+struct arena_allocator {
+    using value_type = T;
+
+    explicit arena_allocator(arena &a_) noexcept : a(a_) {}
+    template <class U>
+    arena_allocator(arena_allocator<U> const &other) noexcept : a(other.a) {}
+
+    std::size_t max_size() const noexcept { return a.limit; }
+    T *allocate(std::size_t const n) {
+        ++a.allocations;
+        if (a.exhausted or n > max_size()) {
+#if LEXEC_HAS_EXCEPTIONS
+            throw std::bad_alloc{};
+#else
+            std::terminate();
+#endif
+        }
+        a.bytes = n;
+        return a.storage + 1;
+    }
+
+    void deallocate(T *const p, std::size_t const n) noexcept {
+        ++a.releases;
+        a.matched = p == a.storage + 1 and n == a.bytes;
+    }
+
+    arena &a;
+};
+
+struct arena_receiver {
+    using receiver_concept = lexec::receiver_t;
+
+    struct environment {
+        explicit environment(arena &a) noexcept : alloc(a) { ++a.environments; }
+        environment(environment &&) = delete;
+        ~environment() { --alloc.a.environments; }
+        arena_allocator<int> const &query(lexec::get_allocator_t) const noexcept { return alloc; }
+        arena_allocator<int> alloc;
+    };
+
+    environment get_env() const noexcept { return environment{a}; }
+    void set_value(void *const address) && noexcept { a.started = address; }
+    arena &a;
+};
+
+using address_sender = lexec::any_sender_of<set_value_t(void *)>;
+
+struct aligned_sender {
+    using sender_concept = lexec::sender_t;
+    using completion_signatures = address_sender::completion_signatures;
+
+    template <class Rcvr>
+    struct alignas(128) operation {
+        using operation_state_concept = lexec::operation_state_t;
+
+        operation(Rcvr rcvr_, arena &a_) : rcvr(std::move(rcvr_)), a(a_) {
+            ++a.constructions;
+#if LEXEC_HAS_EXCEPTIONS
+            if (a.fail_connect) {
+                throw std::runtime_error{"connect"};
+            }
+#endif
+        }
+        operation(operation &&) = delete;
+        ~operation() {
+            ++a.destructions;
+            a.destroyed_while_live = a.environments == 1 and a.releases == 0;
+        }
+        void start() & noexcept { lexec::set_value(std::move(rcvr), static_cast<void *>(this)); }
+        Rcvr rcvr;
+        arena &a;
+    };
+
+    template <class Rcvr>
+    operation<Rcvr> connect(Rcvr rcvr) const { return {std::move(rcvr), a}; }
+    arena &a;
+};
+
+TEST_CASE("any_sender aligns in place") {
+    auto a = arena{};
+    address_sender sender = aligned_sender{a};
+    CHECK(a.allocations == 0);
+    {
+        auto op = lexec::connect(std::move(sender), arena_receiver{a});
+        CHECK(a.allocations == 1);
+        CHECK(a.bytes == a.limit);
+        CHECK(a.constructions == 1);
+        CHECK(a.started == nullptr);
+        lexec::start(op);
+        CHECK(a.started == a.storage + 128);
+        CHECK(a.releases == 0);
+    }
+    CHECK(a.destructions == 1);
+    CHECK(a.destroyed_while_live);
+    CHECK(a.releases == 1);
+    CHECK(a.matched);
+    CHECK(a.environments == 0);
+}
+
+TEST_CASE("any_scheduler allocates before start") {
+    auto a = arena{};
+    auto const scheduler = lexec::any_scheduler<void_sender>{lexec::trampoline_scheduler{}};
+    auto log = lexec_test::completion_log{};
+    auto work = lexec::write_env(lexec::schedule(scheduler), lexec::prop{lexec::get_allocator, arena_allocator<int>{a}});
+    SUBCASE("never started") {
+        {
+            auto op = lexec::connect(std::move(work), lexec_test::checked_receiver<set_value_t(), set_stopped_t()>{&log});
+            CHECK(a.allocations == 1);
+            CHECK(a.releases == 0);
+        }
+        CHECK(log.total() == 0);
+    }
+    SUBCASE("destroyed during start") {
+        lexec_test::start_destroyed_on_completion(std::move(work), log);
+        CHECK(log.value_count == 1);
+    }
+    CHECK(a.allocations == 1);
+    CHECK(a.releases == 1);
+    CHECK(a.matched);
+}
+
+#if LEXEC_HAS_EXCEPTIONS
+TEST_CASE("any_sender rolls back") {
+    auto a = arena{};
+    address_sender sender = aligned_sender{a};
+    SUBCASE("construction fails") {
+        a.fail_connect = true;
+        CHECK_THROWS_AS(lexec::connect(std::move(sender), arena_receiver{a}), std::runtime_error);
+        CHECK(a.constructions == 1);
+        CHECK(a.allocations == 1);
+        CHECK(a.releases == 1);
+        CHECK(a.matched);
+    }
+    SUBCASE("allocation fails") {
+        a.exhausted = true;
+        CHECK_THROWS_AS(lexec::connect(std::move(sender), arena_receiver{a}), std::bad_alloc);
+        CHECK(a.allocations == 1);
+        CHECK(a.constructions == 0);
+        CHECK(a.releases == 0);
+    }
+    SUBCASE("padding exceeds max_size") {
+        a.limit = 128;
+        CHECK_THROWS_AS(lexec::connect(std::move(sender), arena_receiver{a}), std::bad_alloc);
+        CHECK(a.allocations == 0);
+        CHECK(a.constructions == 0);
+    }
+    CHECK(a.destructions == 0);
+    CHECK(a.environments == 0);
+}
+#endif
+
 } // namespace any_sender_test
 
 using any_sender_test::wrapped_token;
@@ -271,11 +443,18 @@ TEST_CASE("the erased sender sees the receiver's stop requests") {
 TEST_CASE("an erased operation may go as soon as a forwarded stop request completes it") {
     auto source = lexec::inplace_stop_source{};
     auto log = lexec_test::completion_log{};
+    auto a = any_sender_test::arena{};
     lexec::any_sender_of<set_value_t(), set_stopped_t()> erased = lexec_test::until_stopped_sender{};
-    lexec_test::start_destroyed_on_completion(
-        lexec::write_env(std::move(erased), lexec::prop{lexec::get_stop_token, wrapped_token{source.get_token()}}), log);
-    source.request_stop();
+    auto env = lexec::env{lexec::prop{lexec::get_stop_token, wrapped_token{source.get_token()}},
+                          lexec::prop{lexec::get_allocator, any_sender_test::arena_allocator<int>{a}}};
+    lexec_test::start_destroyed_on_completion(lexec::write_env(std::move(erased), env), log);
+    CHECK(a.allocations == 1);
+    CHECK(a.releases == 0);
+    auto notifier = std::thread{[&source] { source.request_stop(); }};
+    notifier.join();
     CHECK(log.stopped_count == 1);
+    CHECK(a.releases == 1);
+    CHECK(a.matched);
 }
 
 TEST_CASE("an any_sender can be moved before it is connected") {
