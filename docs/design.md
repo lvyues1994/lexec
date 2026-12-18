@@ -222,23 +222,25 @@ struct then_op {
 
 ## 协程桥
 
-`lexec/coro/co2.hpp` 把 lexec 与 [co2](https://github.com/lvyues1994/coro) 接起来，不在 `execution.hpp` 里，需要 co2 的头文件，且只在开启异常时可用（co2 依赖异常）。命名空间是 `lexec::coro`。
+`lexec/coro/co2.hpp` 把 lexec 与 [co2](https://github.com/lvyues1994/coro) 接起来，不在 `execution.hpp` 里。桥需要支持三种完成通道的 co2 头文件，且仍需开启异常；lexec 核心库不依赖 co2。命名空间是 `lexec::coro`。
 
-- **在 co2 协程里等待 sender**：lexec 的 sender 可以直接 `CO2_AWAIT(sndr)` 或 `CO2_AWAIT_SET(value, sndr)`。`any_sender_of<set_value_t(int)>` 和 `coro::task_sender<T>` 只能移动，具名对象要用 `std::move`。擦除类型仍需单独包含 `lexec/any_sender_of.hpp`，与桥的包含顺序无关。至多支持一种成功签名，结果是一个值、`void` 或多个值的 `std::tuple`；错误以异常抛出（`exception_ptr` 原样，`error_code` 变成 `system_error`，其余包装成异常）。
+- **在 co2 协程里等待 sender**：lexec 的 sender 可以直接 `CO2_AWAIT(sndr)` 或 `CO2_AWAIT_SET(value, sndr)`。`any_sender_of<set_value_t(int)>` 和 `coro::task_sender<T>` 只能移动，具名对象要用 `std::move`。擦除类型仍需单独包含 `lexec/any_sender_of.hpp`，与桥的包含顺序无关。至多支持一种成功签名，结果是一个值、`void` 或多个值的 `std::tuple`。co2 先调用 `await_completion()`，只有成功才由 `await_resume()` 取值。
   - C++17 下，经过 promise 的 `await_transform` 后，co2 的 `toAwaiter` 先找成员 `operator_co_await`，再经 ADL 找非成员，最后用对象本身作 awaiter。ADL 不逐层搜索父命名空间，但会考虑模板实参。因此 `lexec`（擦除）、`lexec::detail`（算法等）、`lexec::coro`（`task_sender`）和 `lexec::coro::detail`（`schedule_sender`）通过 `using` 共享同一个函数，关联多个命名空间时也只有一个桥接候选。
   - 桥只按最外层类型匹配库内 sender，再转发给 `coro::as_awaitable`。新 sender 类型需在桥的 `enable_co2_adl_v` 中登记。第三方 sender 即使以 lexec 类型为模板实参，也保留自己的等待定制；显式 `coro::as_awaitable(sndr)` 则按 sender 协议等待。
   - 直接等待与显式适配使用同一个 awaiter，不增加包装或分配。co2 把 awaiter 移进帧里的槽，所以 awaiter 在 `await_suspend` 之前只存 sender，到了最终地址才在同一块存储里 connect，op state 由此不必可移动。代价是 sender 在 connect 之前多移动一次。`static_thread_pool` 的调度操作在 64 位 Linux 上放得进默认的 64 字节内联槽；超过槽容量的 awaiter 和擦除 sender 的 connect 仍各有自己的分配。
   - 在 `start` 里、在同一线程上同步完成的 sender 不挂起协程，同步 sender 的循环不会加深栈；其他完成都在完成处恢复协程，即使 `start` 还没返回（co2 在调用 `await_suspend` 之前就把协程视为挂起），因此 `schedule` 之后协程一定在调度器的线程上继续。
-  - `set_error` 与 `sync_wait` 共用 `lexec::detail::as_exception_ptr`，在错误引用仍有效时完成转换。若构造 `system_error` 或复制、移动错误失败，awaiter 保存转换异常，仍只完成一次，由 `await_resume` 重抛。异常离开协程体时，co2 先销毁 awaiter 和 op state，再由 `Task` 保存异常，供 `co2::syncWait` 重抛或 `coro::as_sender` 转交。
+  - `set_error` 与 `sync_wait` 共用 `lexec::detail::as_exception_ptr`，在错误引用仍有效时完成转换：`exception_ptr` 原样传递，`error_code` 变成 `system_error`，其余包装成异常。若转换失败则保存转换异常。`await_completion()` 把异常交给 `co2::Error`，最终由 `co2::syncWait` 重抛或 `coro::as_sender` 转交。
   - 被等待的 sender 看到的环境只有协程的 stop token：co2 的 `stop_token` 包成 lexec 的可停止 token `coro::stop_token`，其回调就是 co2 的侵入式 `stop_callback`，不分配。
 - **co2 的 `Task` 当作 sender**：`coro::as_sender(task)`。Task 最终转移到 op state 内嵌的手写 co2 帧，不另分配续体。
   - `connect` 不建停止源。`start` 时，接收者的 `coro::stop_token` 直接传给 Task。对其他 token，静态不可停止或 `stop_possible()` 为假时传空 token；否则构造 co2 `stop_source`（分配一次）并注册转发回调，已请求的停止也会在 Task 启动前传入。
   - `start` 只捕获准备停止桥时的异常。若分配或注册失败，按构造的逆序清理（先回调，后停止源），只销毁已构造的对象并清除存活标记，再发送一次 `set_error(std::exception_ptr)`，立即返回。Task 仍停在初始挂起点，随操作析构回收。
-  - 准备成功后才在捕获范围外调用 `TaskAccess::start`，它可能同步转移到手写帧。正常完成路径先注销回调，再通知接收者。任何完成通知都可能立即销毁操作，发送后不再访问它。
+  - 准备成功后才在捕获范围外调用 `TaskAccess::start`，它可能同步转移到手写帧。完成时先注销回调。`TaskAccess::completionOf` 会取走错误或停止；只有成功才调用 `takeResult`。Task 的错误码按 `system_error` 转交给 `set_error(exception_ptr)`。任何完成通知都可能立即销毁操作，发送后不再访问它。
 - **co2 的 `Scheduler` 当作 lexec 调度器**：`coro::scheduler{pool}`，排队的是嵌在操作里的帧，不分配。
-- **stopped**：co2 没有 stopped 通道，所以等待到 stopped 时向协程抛出 `coro::stopped_error`；以它结束的 Task 被当作 sender 时，又映射回 `set_stopped`。
-- **与 co2 的耦合**：启动 Task 用 co2 根适配器共用的 `co2::detail::TaskAccess`，手写帧依赖 `co2::detail::FrameHeader` 的布局。开发构建通过 FetchContent 固定到 co2 的一个提交；`FETCHCONTENT_SOURCE_DIR_CO2` 可以指向本地副本。
-- **与 C++26 的差异**：C++26 的 `co_await sndr` 在协程的 `unhandled_stopped()` 处理 stopped，不经过异常；awaiter 超出 co2 的内联槽（例如 MSVC 上 `exception_ptr` 为两个指针宽）时，co2 会为它分配一次。
+- **停止与迁移**：等待到 `set_stopped` 时，Task 通过 `return_stopped()` 停止，不再抛 `coro::stopped_error`。反向适配时，原生停止和旧代码抛出的 `coro::stopped_error` 都映射成 `set_stopped`。`co2::scheduleOn` 在目标线程恢复时也是取消点。自定义 promise 要能接收 `return_stopped()`，手写包装 awaiter 应转发 `await_completion()`。
+  - `co2::syncWait(task)` 现在返回 `co2::optional<T>`（`void` 对应 `co2::optional<co2::Unit>`），空表示停止。对 `Task<bool>`，先检查 `result.has_value()`，再读 `*result`；直接判断 `result` 测的是有没有值。要在协程里区分三种结果，可用 `co2::asResult`。
+- **与 co2 的耦合**：手写帧依赖 `co2::detail::FrameHeader` 的布局和 `FrameState::suspended`。开发构建在 [tests/CMakeLists.txt](../tests/CMakeLists.txt) 中固定提交。自行提供头文件或设置 `FETCHCONTENT_SOURCE_DIR_CO2` 时也要更新 co2，并重新编译使用桥的代码。
+  - **已知限制**：[co2 `fe59e19` 的回调登记](https://github.com/lvyues1994/coro/blob/fe59e19304cca91740f55cd48e44ebcbfae7a639/include/co2/stop_token.hpp#L328) 在解锁后才写入 `registered`。另一线程可在停止回调中同步完成并销毁操作，与这次写入竞争。上游修复前，这类用法需要额外同步，确保回调构造完成先于跨线程停止请求。
+- **与 C++26 的差异**：co2 用 `await_completion()` 和 `return_stopped()`，不是 `unhandled_stopped()`；awaiter 超出 co2 的内联槽（例如 MSVC 上 `exception_ptr` 为两个指针宽）时，co2 会为它分配一次。
 
 ## 命名与风格
 

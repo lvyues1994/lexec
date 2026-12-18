@@ -51,7 +51,7 @@ list(FILTER lexec_bridge_headers INCLUDE REGEX "^lexec/coro/")
 lexec_add_header_check(lexec_header_check ${lexec_public_headers})
 target_link_libraries(lexec_header_check PRIVATE lexec::lexec lexec_dev)
 
-# The co2 bridge, whose tests fetch co2; co2 needs exceptions, and its headers are
+# The co2 bridge, whose tests fetch co2; the bridge needs exceptions, and co2's headers are
 # included as system headers so that lexec's warnings do not apply to them.
 if(LEXEC_WITH_CO2 AND NOT LEXEC_DISABLE_EXCEPTIONS)
     if(CMAKE_VERSION VERSION_LESS 3.25)
@@ -59,7 +59,7 @@ if(LEXEC_WITH_CO2 AND NOT LEXEC_DISABLE_EXCEPTIONS)
     else()
         FetchContent_Declare(co2
             GIT_REPOSITORY https://github.com/lvyues1994/coro.git
-            GIT_TAG a265e5771b0e3ca68d6d473b9bb410fadddf4c23
+            GIT_TAG fe59e19304cca91740f55cd48e44ebcbfae7a639
             SYSTEM)
         FetchContent_MakeAvailable(co2)
 
