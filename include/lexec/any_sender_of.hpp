@@ -124,10 +124,10 @@ struct query_entry {
     static typename query_signature<Sig>::result call(void const *const target) noexcept {
         using query = typename query_signature<Sig>::query;
         auto const &source = *static_cast<Target const *>(target);
-        static_assert(query_signature<Sig>::template accepts<decltype(source.environment())>(),
+        static_assert(query_signature<Sig>::template accepts<decltype(source.template environment<query>())>(),
                       "lexec: an erased query and its result conversion must be noexcept; references must "
                       "bind directly to an lvalue from an lvalue environment");
-        auto const &env = source.environment();
+        auto const &env = source.template environment<query>();
         return query{}(env);
     }
 };
@@ -431,6 +431,7 @@ struct sender_vtable<Sigs, Queries, queries<SQs...>> : query_entry<SQs>... {
 // Answers the sender's own queries through the erased sender's vtable.
 template <class Sndr>
 struct sender_attrs_target {
+    template <class>
     decltype(auto) environment() const noexcept { return lexec::get_env(*sndr); }
 
     Sndr const *sndr;
@@ -492,7 +493,15 @@ struct any_operation {
         Tag{}(static_cast<Rcvr &&>(rcvr), static_cast<Args &&>(args)...);
     }
 
-    decltype(auto) environment() const noexcept { return lexec::get_env(rcvr); }
+    template <class Query>
+    decltype(auto) environment() const noexcept {
+        if constexpr (std::is_same_v<Query, get_allocator_t>) {
+            // Nested erasure must allocate from a resource that outlives its operation.
+            return (inner.env);
+        } else {
+            return lexec::get_env(rcvr);
+        }
+    }
 
     inplace_stop_token stop_token() const noexcept {
         if constexpr (stop_adapter<token_type>::passes_through) {

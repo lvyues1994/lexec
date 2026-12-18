@@ -175,7 +175,7 @@ struct then_op {
 
 `any_sender<AnyReceiver, SenderQueries>` 构造时检查具体 sender 的属性查询 `SenderQueries`，`connect` 时才检查 `AnyReceiver` 列出的查询能否由具体接收者回答。不满足要求的重载不参与匹配，可分别用 `std::is_constructible_v` 和 `lexec::is_sender_to_v` 检查。
 
-两侧都看原对象的 `get_env()` 返回类型，不看擦除后按值返回的代理。每次查询重新取得环境，以 `const` 左值调用 `Q{}(env)`，不缓存环境。查询及其结果到声明类型的隐式转换（包括复制）都必须不抛异常。小型且构造不抛异常的调度器可以按值转换成 `any_scheduler`。按值返回的视图、指针或 `reference_wrapper` 不拥有目标，仍须由提供者保证目标存活。
+两侧都看原对象的 `get_env()` 返回类型，不看擦除后按值返回的代理。以 `const` 左值调用 `Q{}(env)`；显式转发接收者的 `get_allocator` 时，复用连接时保留的环境，以免嵌套操作从临时资源分配。其他查询仍每次重新取得环境。查询及其结果到声明类型的隐式转换（包括复制）都必须不抛异常。小型且构造不抛异常的调度器可以按值转换成 `any_scheduler`。按值返回的视图、指针或 `reference_wrapper` 不拥有目标，仍须由提供者保证目标存活。
 
 声明 `T const &` 或 `T &` 时，`get_env()` 必须返回稳定左值，`Q{}(env)` 也必须返回能直接绑定的左值。允许增加 `const` 或绑定到可访问的基类子对象；不接受值转引用、`short const &` 转 `int const &`、用户定义转换或右值引用。即使临时视图实际指向长期存活的对象，也保守拒绝。类型检查不能证明用户返回的引用有效；提供者仍须保证环境和所借对象活到最后一次使用，不能假定移动或消费 sender 后借用仍有效。
 

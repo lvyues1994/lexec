@@ -306,6 +306,41 @@ TEST_CASE("any_scheduler allocates before start") {
     CHECK(a.matched);
 }
 
+TEST_CASE("nested erasure retains the environment supplying the forwarded allocator") {
+    using allocator = std::allocator<std::byte>;
+    struct environment {
+        environment const *&owner;
+        environment(environment &&) = delete;
+        explicit environment(environment const *&owner_) noexcept : owner(owner_) {}
+        ~environment() {
+            if (owner == this) {
+                owner = nullptr;
+            }
+        }
+        allocator query(lexec::get_allocator_t) const noexcept {
+            owner = this;
+            return {};
+        }
+    };
+    struct receiver {
+        using receiver_concept = lexec::receiver_t;
+        environment const *&owner;
+        environment get_env() const noexcept { return environment{owner}; }
+        void set_value() && noexcept {}
+    };
+    using queries = lexec::queries<allocator(lexec::get_allocator_t) noexcept>;
+    using outer = lexec::any_sender<lexec::any_receiver<completion_signatures<set_value_t()>, queries>>;
+    environment const *owner = nullptr;
+    {
+        outer sender = lexec::any_sender_of<set_value_t()>{lexec::just()};
+        auto op = lexec::connect(std::move(sender), receiver{owner});
+        CHECK(owner != nullptr);
+        lexec::start(op);
+        CHECK(owner != nullptr);
+    }
+    CHECK(owner == nullptr);
+}
+
 #if LEXEC_HAS_EXCEPTIONS
 TEST_CASE("any_sender rolls back") {
     auto a = arena{};
