@@ -31,6 +31,7 @@
 
 #include <co2/completion.hpp>
 #include <co2/coroutine_handle.hpp>
+#include <co2/env.hpp>
 #include <co2/error.hpp>
 #include <co2/scheduler.hpp>
 #include <co2/stop_token.hpp>
@@ -107,17 +108,7 @@ struct resumable_frame {
     void *owner;
 };
 
-template <class Promise>
-auto promise_stop_token(Promise &promise, int) noexcept -> decltype(::co2::stop_token(promise.get_stop_token())) {
-    return promise.get_stop_token();
-}
-
-template <class Promise>
-::co2::stop_token promise_stop_token(Promise &, long) noexcept {
-    return {};
-}
-
-// The environment an awaited sender sees: the awaiting coroutine's stop token.
+// The awaiting coroutine's stop token, or an empty one under co2::unstoppable.
 struct awaiter_env {
     stop_token query(get_stop_token_t) const noexcept { return *token; }
 
@@ -245,7 +236,7 @@ struct sender_awaiter<Sndr, std::void_t<awaited_value_t<Sndr>>> {
     template <class Promise>
     bool await_suspend(::co2::coroutine_handle<Promise> const awaiting) {
         waiter = awaiting;
-        token = stop_token{promise_stop_token(awaiting.promise(), 0)};
+        token = stop_token{::co2::detail::stopTokenOf(awaiting)};
         auto sndr = static_cast<Sndr &&>(sender());
         sender().~Sndr();
         holds = holding::nothing;

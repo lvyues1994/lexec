@@ -336,6 +336,28 @@ TEST_CASE("an awaited sender sees the coroutine's co2 stop token") {
     CHECK_FALSE(co2::syncWait(hop_to(pool.get_scheduler()), source.get_token()).has_value());
 }
 
+TEST_CASE("co2::unstoppable hides the outer stop token from a sender") {
+    auto source = co2::stop_source{};
+    source.request_stop();
+    auto const token = source.get_token();
+    auto const read_token = lexec::read_env(lexec::get_stop_token);
+
+    auto const plain = co2::syncWait(read_token, token);
+    REQUIRE(plain.has_value());
+    CHECK(plain->token == token);
+    CHECK(plain->stop_requested());
+
+    auto const masked = co2::syncWait(co2::unstoppable(read_token), token);
+    REQUIRE(masked.has_value());
+    CHECK_FALSE(masked->stop_possible());
+    CHECK_FALSE(masked->stop_requested());
+}
+
+TEST_CASE("co2::unstoppable forwards a sender's own stop and error") {
+    CHECK_FALSE(co2::syncWait(co2::unstoppable(lexec::just_stopped())).has_value());
+    CHECK_THROWS_AS(co2::syncWait(co2::unstoppable(lexec::just_error(5))), int);
+}
+
 TEST_CASE("a co2 Task runs as a sender") {
     CHECK(std::get<0>(*lexec::sync_wait(lexec::coro::as_sender(await_value()))) == 42);
     CHECK(lexec::sync_wait(lexec::coro::as_sender(void_task())).has_value());

@@ -230,7 +230,8 @@ struct then_op {
   - 直接等待与显式适配使用同一个 awaiter，不增加包装或分配。co2 把 awaiter 移进帧里的槽，所以 awaiter 在 `await_suspend` 之前只存 sender，到了最终地址才在同一块存储里 connect，op state 由此不必可移动。代价是 sender 在 connect 之前多移动一次。`static_thread_pool` 的调度操作在 64 位 Linux 上放得进默认的 64 字节内联槽；超过槽容量的 awaiter 和擦除 sender 的 connect 仍各有自己的分配。
   - 在 `start` 里、在同一线程上同步完成的 sender 不挂起协程，同步 sender 的循环不会加深栈；其他完成都在完成处恢复协程，即使 `start` 还没返回（co2 在调用 `await_suspend` 之前就把协程视为挂起），因此 `schedule` 之后协程一定在调度器的线程上继续。
   - `set_error` 与 `sync_wait` 共用 `lexec::detail::as_exception_ptr`，在错误引用仍有效时完成转换：`exception_ptr` 原样传递，`error_code` 变成 `system_error`，其余包装成异常。若转换失败则保存转换异常。`await_completion()` 把异常交给 `co2::Error`，最终由 `co2::syncWait` 重抛或 `coro::as_sender` 转交。
-  - 被等待的 sender 看到的环境只有协程的 stop token：co2 的 `stop_token` 包成 lexec 的可停止 token `coro::stop_token`，其回调就是 co2 的侵入式 `stop_callback`，不分配。
+  - 被等待的 sender 看到的环境只有 stop token。桥用 `co2::detail::stopTokenOf` 从等待者的句柄取 `co2::stop_token`，包成 lexec 的可停止 token `coro::stop_token`，其回调就是 co2 的侵入式 `stop_callback`，不分配。
+  - `co2::unstoppable(sndr)` 传入类型擦除的 `co2::coroutine_handle<>`，sender 看到空 token（`stop_possible()` 为假）。这只屏蔽外层的停止请求，sender 自己的 `set_stopped` 和 `set_error` 仍通过 `await_completion()` 传给协程。
 - **co2 的 `Task` 当作 sender**：`coro::as_sender(task)`。Task 最终转移到 op state 内嵌的手写 co2 帧，不另分配续体。
   - `connect` 不建停止源。`start` 时，接收者的 `coro::stop_token` 直接传给 Task。对其他 token，静态不可停止或 `stop_possible()` 为假时传空 token；否则构造 co2 `stop_source`（分配一次）并注册转发回调，已请求的停止也会在 Task 启动前传入。
   - `start` 只捕获准备停止桥时的异常。若分配或注册失败，按构造的逆序清理（先回调，后停止源），只销毁已构造的对象并清除存活标记，再发送一次 `set_error(std::exception_ptr)`，立即返回。Task 仍停在初始挂起点，随操作析构回收。
