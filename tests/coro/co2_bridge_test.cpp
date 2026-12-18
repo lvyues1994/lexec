@@ -9,6 +9,7 @@
 
 #include <doctest/doctest.h>
 
+#include <atomic>
 #include <exception>
 #include <memory>
 #include <ostream>
@@ -109,6 +110,11 @@ struct throwing_category final : std::error_category {
     std::string message(int) const override { throw std::logic_error{"message"}; }
 };
 
+struct stopped_message_category final : std::error_category {
+    char const *name() const noexcept override { return "stopped_message"; }
+    std::string message(int) const override { throw lexec::coro::stopped_error{}; }
+};
+
 struct ref_error_sender {
     struct error {
         error() = default;
@@ -148,6 +154,20 @@ CO2_END
 
 auto await_stopped() CO2_BEG(co2::Task<>, ()) {
     CO2_AWAIT(lexec::just_stopped());
+}
+CO2_END
+
+auto native_hop(co2::Scheduler &sch) CO2_BEG(co2::Task<int>, (sch)) {
+    CO2_AWAIT(co2::scheduleOn(sch));
+    CO2_RETURN(42);
+}
+CO2_END
+
+auto native_error(std::error_code code, co2::Scheduler *sch = nullptr) CO2_BEG(co2::Task<>, (code, sch)) {
+    if (sch) {
+        CO2_AWAIT(co2::scheduleOn(*sch));
+    }
+    CO2_AWAIT(co2::just_error(code));
 }
 CO2_END
 
@@ -241,7 +261,9 @@ TEST_CASE("co2 ADL finds erased, task and schedule senders") {
 
     auto pool = co2::ThreadPool{1};
     auto const sch = lexec::coro::scheduler{pool};
-    CHECK(co2::syncWait(hop_to(sch)) != std::this_thread::get_id());
+    auto const where = co2::syncWait(hop_to(sch));
+    REQUIRE(where.has_value());
+    CHECK(*where != std::this_thread::get_id());
     auto mixed = lexec::when_all(lexec::schedule(sch), lexec::coro::as_sender(await_nothing()));
     CHECK(co2::syncWait(await_int(std::move(mixed))) == 7);
 }
@@ -255,7 +277,7 @@ TEST_CASE("co2 ADL preserves a third-party awaiter unless explicitly adapted") {
     CHECK(co2::syncWait(await_int(lexec::coro::as_awaitable(sndr))) == 23);
 }
 
-TEST_CASE("an awaited sender's error is thrown into the coroutine") {
+TEST_CASE("co2 syncWait rethrows an awaited sender's error") {
     CHECK_THROWS_AS(co2::syncWait(await_exception()), std::runtime_error);
     CHECK_THROWS_AS(co2::syncWait(await_error_code()), std::system_error);
     CHECK_THROWS_AS(co2::syncWait(await_int_error()), int);
@@ -288,8 +310,11 @@ TEST_CASE("co2 delivers error conversion failures once") {
     CHECK(destroyed == 2);
 }
 
-TEST_CASE("an awaited sender's stopped completion is thrown as stopped_error") {
-    CHECK_THROWS_AS(co2::syncWait(await_stopped()), lexec::coro::stopped_error);
+TEST_CASE("an awaited sender stops the co2 Task without throwing") {
+    CHECK_FALSE(co2::syncWait(await_stopped()).has_value());
+    auto const outcome = co2::syncWait(co2::asResult(await_stopped()));
+    REQUIRE(outcome.has_value());
+    CHECK(outcome->isStopped());
 }
 
 TEST_CASE("awaiting senders that complete synchronously does not grow the stack") {
@@ -302,7 +327,9 @@ TEST_CASE("awaiting schedule resumes the coroutine on the scheduler") {
     auto pool = lexec::static_thread_pool{2};
     auto on_caller = 0;
     for (auto i = 0; i < 200; ++i) {
-        if (co2::syncWait(hop_to(pool.get_scheduler())) == std::this_thread::get_id()) {
+        auto const where = co2::syncWait(hop_to(pool.get_scheduler()));
+        REQUIRE(where.has_value());
+        if (*where == std::this_thread::get_id()) {
             ++on_caller;
         }
     }
@@ -311,11 +338,33 @@ TEST_CASE("awaiting schedule resumes the coroutine on the scheduler") {
 
 TEST_CASE("an awaited sender sees the coroutine's co2 stop token") {
     auto source = co2::stop_source{};
-    CHECK_FALSE(co2::syncWait(read_stop_token(), source.get_token()));
+    CHECK(co2::syncWait(read_stop_token(), source.get_token()) == false);
     source.request_stop();
-    CHECK(co2::syncWait(read_stop_token(), source.get_token()));
+    CHECK(co2::syncWait(read_stop_token(), source.get_token()) == true);
     auto pool = lexec::static_thread_pool{1};
-    CHECK_THROWS_AS(co2::syncWait(hop_to(pool.get_scheduler()), source.get_token()), lexec::coro::stopped_error);
+    CHECK_FALSE(co2::syncWait(hop_to(pool.get_scheduler()), source.get_token()).has_value());
+}
+
+TEST_CASE("co2::unstoppable hides the outer stop token from a sender") {
+    auto source = co2::stop_source{};
+    source.request_stop();
+    auto const token = source.get_token();
+    auto const read_token = lexec::read_env(lexec::get_stop_token);
+
+    auto const plain = co2::syncWait(read_token, token);
+    REQUIRE(plain.has_value());
+    CHECK(plain->token == token);
+    CHECK(plain->stop_requested());
+
+    auto const masked = co2::syncWait(co2::unstoppable(read_token), token);
+    REQUIRE(masked.has_value());
+    CHECK_FALSE(masked->stop_possible());
+    CHECK_FALSE(masked->stop_requested());
+}
+
+TEST_CASE("co2::unstoppable forwards a sender's own stop and error") {
+    CHECK_FALSE(co2::syncWait(co2::unstoppable(lexec::just_stopped())).has_value());
+    CHECK_THROWS_AS(co2::syncWait(co2::unstoppable(lexec::just_error(5))), int);
 }
 
 TEST_CASE("a co2 Task runs as a sender") {
@@ -327,6 +376,50 @@ TEST_CASE("a co2 Task runs as a sender") {
         lexec::when_all(lexec::coro::as_sender(await_value()), lexec::coro::as_sender(await_nothing())));
     CHECK(std::get<0>(*both) == 42);
     CHECK(std::get<1>(*both) == 7);
+}
+
+TEST_CASE("a native co2 cancellation point stops its sender exactly once") {
+    auto executor = co2::ManualExecutor{};
+    auto source = lexec::inplace_stop_source{};
+    auto log = lexec_test::completion_log{};
+    lexec_test::start_destroyed_on_completion(
+        lexec::write_env(lexec::coro::as_sender(native_hop(executor)), lexec::prop{lexec::get_stop_token, source.get_token()}),
+        log);
+    source.request_stop();
+    CHECK(log.total() == 0);
+    REQUIRE(executor.runOne());
+    CHECK(log.stopped_count == 1);
+    CHECK(log.total() == 1);
+}
+
+TEST_CASE("co2 error codes remain errors and legacy stopped_error still means stopped") {
+    auto const code = std::make_error_code(std::errc::operation_canceled);
+    CHECK_THROWS_AS(lexec::sync_wait(lexec::coro::as_sender(native_error(code))), std::system_error);
+    auto legacy = await_error(lexec::just_error(lexec::coro::stopped_error{}));
+    CHECK_FALSE(lexec::sync_wait(lexec::coro::as_sender(std::move(legacy))).has_value());
+}
+
+TEST_CASE("a stopped_error from a native co2 error code's message stays on the error channel") {
+    auto const category = stopped_message_category{};
+    auto const code = std::error_code{1, category};
+    auto executor = co2::ManualExecutor{};
+    auto log = lexec_test::completion_log{};
+    lexec_test::start_destroyed_on_completion(lexec::coro::as_sender(native_error(code, &executor)), log);
+    CHECK(log.total() == 0);
+    REQUIRE(executor.runOne());
+    CHECK(log.error_count == 1);
+    CHECK(log.stopped_count == 0);
+    CHECK(log.total() == 1);
+
+    // Some standard libraries may defer formatting the message.
+    auto const run = [code] { lexec::sync_wait(lexec::coro::as_sender(native_error(code))); };
+    try {
+        static_cast<void>(std::system_error{code});
+    } catch (lexec::coro::stopped_error const &) {
+        CHECK_THROWS_AS(run(), lexec::coro::stopped_error);
+        return;
+    }
+    CHECK_THROWS_AS(run(), std::system_error);
 }
 
 TEST_CASE("a lexec stop request reaches a co2 Task run as a sender") {
@@ -387,6 +480,27 @@ TEST_CASE("a forwarded stop can destroy the co2 Task operation inside the callba
         log);
     CHECK(log.total() == 0);
     source.request_stop();
+    CHECK(log.stopped_count == 1);
+    CHECK(log.total() == 1);
+}
+
+TEST_CASE("a native co2 stop on another thread can destroy the awaiting Task operation") {
+    auto source = co2::stop_source{};
+    auto const env = lexec::prop{lexec::get_stop_token, lexec::coro::stop_token{source.get_token()}};
+    auto task = await_error(lexec_test::until_stopped_sender{});
+    auto log = lexec_test::completion_log{};
+
+    // Only delay the request. A release/acquire gate would hide writes after registration from TSan.
+    auto ready = std::atomic<bool>{false};
+    auto requester = std::thread{[&source, &ready] {
+        while (not ready.load(std::memory_order_relaxed)) {
+            std::this_thread::yield();
+        }
+        source.request_stop();
+    }};
+    lexec_test::start_destroyed_on_completion(lexec::write_env(lexec::coro::as_sender(std::move(task)), env), log);
+    ready.store(true, std::memory_order_relaxed);
+    requester.join();
     CHECK(log.stopped_count == 1);
     CHECK(log.total() == 1);
 }

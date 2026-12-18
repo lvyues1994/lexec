@@ -1,8 +1,8 @@
 #pragma once
 
 // The bridge between lexec and co2, the C++14 stackless coroutine library
-// (https://github.com/lvyues1994/coro). It needs co2's headers, and exceptions, which co2
-// relies on. In a co2 coroutine:
+// (https://github.com/lvyues1994/coro). The bridge needs co2's completion channels
+// and exceptions. In a co2 coroutine:
 //
 //   CO2_AWAIT_SET(value, lexec::just(1));                 // any lexec sender
 //   CO2_AWAIT(lexec::schedule(pool.get_scheduler()));     // resumes on the pool
@@ -13,8 +13,8 @@
 //   lexec::sync_wait(lexec::coro::as_sender(make_task()));
 //   lexec::schedule(lexec::coro::scheduler{co2_pool});
 //
-// co2 has no stopped channel: a stopped completion is thrown into the coroutine as
-// lexec::coro::stopped_error, and a Task that ends with it completes with set_stopped.
+// A stopped completion travels in either direction without throwing. co2::syncWait
+// returns an empty optional for a stopped Task.
 
 #include <lexec/core/completion_signatures.hpp>
 #include <lexec/core/completion_tags.hpp>
@@ -29,7 +29,10 @@
 #include <lexec/detail/meta.hpp>
 #include <lexec/stop_token.hpp>
 
+#include <co2/completion.hpp>
 #include <co2/coroutine_handle.hpp>
+#include <co2/env.hpp>
+#include <co2/error.hpp>
 #include <co2/scheduler.hpp>
 #include <co2/stop_token.hpp>
 #include <co2/task.hpp>
@@ -42,12 +45,12 @@
 #include <utility>
 
 #if not LEXEC_HAS_EXCEPTIONS
-#error "lexec's co2 bridge needs exceptions, as co2 does"
+#error "lexec's co2 bridge needs exceptions"
 #endif
 
 namespace lexec::coro {
 
-// Thrown into a co2 coroutine whose awaited sender completed with set_stopped.
+// Compatibility with callers that use await_resume without await_completion.
 struct stopped_error : std::exception {
     char const *what() const noexcept override { return "lexec::coro: the awaited sender completed with stopped"; }
 };
@@ -74,7 +77,8 @@ struct stop_callback : private ::co2::stop_callback<Fn> {
     using callback_type = Fn;
 
     template <class Init, std::enable_if_t<std::is_constructible_v<Fn, Init>, int> = 0>
-    explicit stop_callback(stop_token const &token_, Init &&init) noexcept(std::is_nothrow_constructible_v<Fn, Init>)
+    explicit stop_callback(stop_token const &token_, Init &&init) noexcept(
+        std::is_nothrow_constructible_v<::co2::stop_callback<Fn>, ::co2::stop_token const &, Init>)
         : ::co2::stop_callback<Fn>(token_.token, static_cast<Init &&>(init)) {}
 };
 
@@ -87,7 +91,8 @@ using lexec::detail::type_list;
 struct resumable_frame {
     template <class Owner, void (*Fn)(Owner &) noexcept>
     static resumable_frame make(Owner &owner) noexcept {
-        return resumable_frame{{&::co2::detail::noopDestroy, &step<Owner, Fn>, false, false}, &owner};
+        return resumable_frame{{&::co2::detail::noopDestroy, &step<Owner, Fn>, ::co2::detail::FrameState::suspended},
+                               &owner};
     }
 
     ::co2::coroutine_handle<> handle() noexcept { return ::co2::coroutine_handle<>::from_address(&header); }
@@ -103,17 +108,7 @@ struct resumable_frame {
     void *owner;
 };
 
-template <class Promise>
-auto promise_stop_token(Promise &promise, int) noexcept -> decltype(::co2::stop_token(promise.get_stop_token())) {
-    return promise.get_stop_token();
-}
-
-template <class Promise>
-::co2::stop_token promise_stop_token(Promise &, long) noexcept {
-    return {};
-}
-
-// The environment an awaited sender sees: the awaiting coroutine's stop token.
+// The awaiting coroutine's stop token, or an empty one under co2::unstoppable.
 struct awaiter_env {
     stop_token query(get_stop_token_t) const noexcept { return *token; }
 
@@ -121,10 +116,7 @@ struct awaiter_env {
 };
 
 template <class ValueLists>
-struct awaited_value {
-    static_assert(lexec::detail::dependent_false<ValueLists>,
-                  "lexec::coro: an awaited sender must have at most one value completion signature");
-};
+struct awaited_value;
 
 template <>
 struct awaited_value<type_list<>> {
@@ -151,8 +143,22 @@ template <class Sndr>
 using awaited_value_t = typename awaited_value<lexec::detail::gather_signatures_t<
     set_value_t, completion_signatures_of_t<Sndr, awaiter_env>, type_list, type_list>>::type;
 
-template <class Sndr>
-struct sender_awaiter;
+// co2's noexcept probe needs a complete return type even for an unevaluated ADL
+// lookup. Defer signature diagnostics until the awaiter is constructed.
+template <class Sndr, class = void>
+struct sender_awaiter {
+    template <class S>
+    explicit sender_awaiter(S &&) {
+        if constexpr (not is_sender_in_v<Sndr, awaiter_env>) {
+            static_assert(lexec::detail::dependent_false<S>,
+                          "lexec::coro: the sender's completion signatures cannot be computed "
+                          "in the awaiter's environment");
+        } else {
+            static_assert(lexec::detail::dependent_false<S>,
+                          "lexec::coro: an awaited sender must have at most one value completion signature");
+        }
+    }
+};
 
 // The awaiter whose operation this thread is starting, and where to record that the
 // operation completed during start.
@@ -195,7 +201,7 @@ struct awaiter_receiver {
 // suspended before await_suspend, so a completion on another thread resumes it at once,
 // and await_suspend then touches nothing but its own stack.
 template <class Sndr>
-struct sender_awaiter {
+struct sender_awaiter<Sndr, std::void_t<awaited_value_t<Sndr>>> {
     using value_type = awaited_value_t<Sndr>;
     using receiver = awaiter_receiver<Sndr>;
     using operation = connect_result_t<Sndr, receiver>;
@@ -236,7 +242,7 @@ struct sender_awaiter {
     template <class Promise>
     bool await_suspend(::co2::coroutine_handle<Promise> const awaiting) {
         waiter = awaiting;
-        token = stop_token{promise_stop_token(awaiting.promise(), 0)};
+        token = stop_token{::co2::detail::stopTokenOf(awaiting)};
         auto sndr = static_cast<Sndr &&>(sender());
         sender().~Sndr();
         holds = holding::nothing;
@@ -248,6 +254,16 @@ struct sender_awaiter {
         lexec::start(op());
         current_start = outer;
         return not completed_inline;
+    }
+
+    ::co2::Completion await_completion() noexcept {
+        if (outcome == outcome_kind::stopped) {
+            return ::co2::Completion::stopped();
+        }
+        if (outcome == outcome_kind::error) {
+            return ::co2::Completion::error(::co2::Error{static_cast<std::exception_ptr &&>(error())});
+        }
+        return ::co2::Completion::value();
     }
 
     value_type await_resume() {
@@ -422,13 +438,26 @@ private:
         if constexpr (forwards_stop) {
             self.reset_callback();
         }
-        if (::co2::detail::TaskAccess::hasError(self.task)) {
+        // completionOf consumes an error or a stop. Only a value may be taken below.
+        auto const completion = ::co2::detail::TaskAccess::completionOf(self.task);
+        if (completion.isStopped()) {
+            lexec::set_stopped(static_cast<Rcvr &&>(self.rcvr));
+            return;
+        }
+        if (completion.hasError()) {
+            auto const &error = completion.error();
+            auto exception = error.exception();
+            if (not exception) {
+                // A stopped_error thrown by the code's message() is not a legacy stop.
+                lexec::set_error(static_cast<Rcvr &&>(self.rcvr), lexec::detail::as_exception_ptr(error.code()));
+                return;
+            }
             try {
-                ::co2::detail::TaskAccess::rethrowError(self.task);
+                std::rethrow_exception(exception);
             } catch (stopped_error const &) {
                 lexec::set_stopped(static_cast<Rcvr &&>(self.rcvr));
             } catch (...) {
-                lexec::set_error(static_cast<Rcvr &&>(self.rcvr), std::current_exception());
+                lexec::set_error(static_cast<Rcvr &&>(self.rcvr), static_cast<std::exception_ptr &&>(exception));
             }
             return;
         }
@@ -477,8 +506,8 @@ struct task_value_completion<void> {
 } // namespace detail
 
 // A co2 Task as a sender: starting it starts the Task, which then runs wherever it
-// schedules itself; it completes with the Task's value, its exception, or stopped when
-// that exception is stopped_error. The receiver's stop requests reach the Task's token.
+// schedules itself. A stopped Task or a legacy stopped_error completes with set_stopped.
+// The receiver's stop requests reach the Task's token.
 template <class T>
 struct task_sender {
     using sender_concept = sender_t;
