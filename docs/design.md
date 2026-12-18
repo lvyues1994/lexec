@@ -227,7 +227,10 @@ struct then_op {
   - 在 `start` 里、在同一线程上同步完成的 sender 不挂起协程，同步 sender 的循环不会加深栈；其他完成都在完成处恢复协程，即使 `start` 还没返回（co2 在调用 `await_suspend` 之前就把协程视为挂起），因此 `schedule` 之后协程一定在调度器的线程上继续。
   - `set_error` 与 `sync_wait` 共用 `lexec::detail::as_exception_ptr`，在错误引用仍有效时完成转换。若构造 `system_error` 或复制、移动错误失败，awaiter 保存转换异常，仍只完成一次，由 `await_resume` 重抛。异常离开协程体时，co2 先销毁 awaiter 和 op state，再由 `Task` 保存异常，供 `co2::syncWait` 重抛或 `coro::as_sender` 转交。
   - 被等待的 sender 看到的环境只有协程的 stop token：co2 的 `stop_token` 包成 lexec 的可停止 token `coro::stop_token`，其回调就是 co2 的侵入式 `stop_callback`，不分配。
-- **co2 的 `Task` 当作 sender**：`coro::as_sender(task)`。op state 里有一个手写的 co2 帧，作为 Task 最终转移的目标，所以除 Task 自己的帧外不分配。接收者的 token 是 `coro::stop_token` 时直接传给 Task；不可停止时传空 token；否则建一个 co2 `stop_source` 并注册 lexec 回调转发停止请求（`stop_source` 分配一次）。
+- **co2 的 `Task` 当作 sender**：`coro::as_sender(task)`。Task 最终转移到 op state 内嵌的手写 co2 帧，不另分配续体。
+  - `connect` 不建停止源。`start` 时，接收者的 `coro::stop_token` 直接传给 Task。对其他 token，静态不可停止或 `stop_possible()` 为假时传空 token；否则构造 co2 `stop_source`（分配一次）并注册转发回调，已请求的停止也会在 Task 启动前传入。
+  - `start` 只捕获准备停止桥时的异常。若分配或注册失败，按构造的逆序清理（先回调，后停止源），只销毁已构造的对象并清除存活标记，再发送一次 `set_error(std::exception_ptr)`，立即返回。Task 仍停在初始挂起点，随操作析构回收。
+  - 准备成功后才在捕获范围外调用 `TaskAccess::start`，它可能同步转移到手写帧。正常完成路径先注销回调，再通知接收者。任何完成通知都可能立即销毁操作，发送后不再访问它。
 - **co2 的 `Scheduler` 当作 lexec 调度器**：`coro::scheduler{pool}`，排队的是嵌在操作里的帧，不分配。
 - **stopped**：co2 没有 stopped 通道，所以等待到 stopped 时向协程抛出 `coro::stopped_error`；以它结束的 Task 被当作 sender 时，又映射回 `set_stopped`。
 - **与 co2 的耦合**：启动 Task 用 co2 根适配器共用的 `co2::detail::TaskAccess`，手写帧依赖 `co2::detail::FrameHeader` 的布局。开发构建通过 FetchContent 固定到 co2 的一个提交；`FETCHCONTENT_SOURCE_DIR_CO2` 可以指向本地副本。

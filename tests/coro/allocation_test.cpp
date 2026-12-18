@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <exception>
+#include <new>
 #include <set>
 #include <thread>
 #include <tuple>
@@ -28,6 +29,27 @@ auto just_value() CO2_BEG(co2::Task<int>, ()) {
     CO2_RETURN(5);
 }
 CO2_END
+
+auto task_token(int &starts) CO2_BEG(co2::Task<co2::stop_token>, (starts), co2::stop_token token;) {
+    ++starts;
+    CO2_AWAIT_SET(token, co2::getStopToken());
+    CO2_RETURN(token);
+}
+CO2_END
+
+struct allocation_receiver {
+    using receiver_concept = lexec::receiver_t;
+
+    void set_value(co2::stop_token) && noexcept { ++calls; }
+    void set_stopped() && noexcept { ++calls; }
+    void set_error(std::exception_ptr e) && noexcept {
+        ++calls;
+        error = std::move(e);
+    }
+
+    int &calls;
+    std::exception_ptr &error;
+};
 
 // MSVC constructs a module's thread_local objects when a thread starts, so measuring
 // begins only after every worker has run work.
@@ -65,4 +87,50 @@ TEST_CASE("a co2 Task run as a sender allocates nothing beyond the coroutine fra
     CHECK(std::get<0>(*lexec::sync_wait(lexec::coro::as_sender(just_value()))) == 5);
     auto const after = lexec_test::allocation_count();
     CHECK(after - before == 1);
+}
+
+TEST_CASE("a co2 Task only allocates a stop source when forwarding is needed") {
+    auto const run = [](auto const token, std::size_t const expected_allocations) {
+        auto starts = 0;
+        auto task = task_token(starts);
+        auto const before = lexec_test::allocation_count();
+        auto const result = lexec::sync_wait(lexec::write_env(lexec::coro::as_sender(std::move(task)),
+                                                             lexec::prop{lexec::get_stop_token, token}));
+        auto const after = lexec_test::allocation_count();
+        CHECK(after - before == expected_allocations);
+        CHECK(starts == 1);
+        REQUIRE(result.has_value());
+        return std::get<0>(*result);
+    };
+    auto const before = lexec_test::allocation_count();
+    auto native = co2::stop_source{};
+    auto const source_allocations = lexec_test::allocation_count() - before;
+    auto const direct = run(lexec::coro::stop_token{native.get_token()}, 0);
+    auto const empty = run(lexec::inplace_stop_token{}, 0);
+    CHECK(direct == native.get_token());
+    CHECK(empty == co2::stop_token{});
+
+    auto source = lexec::inplace_stop_source{};
+    source.request_stop();
+    auto const forwarded = run(source.get_token(), source_allocations);
+    CHECK(forwarded.stop_requested());
+}
+
+TEST_CASE("a co2 Task reports stop source allocation failure without starting") {
+    auto source = lexec::inplace_stop_source{};
+    auto starts = 0;
+    auto calls = 0;
+    auto error = std::exception_ptr{};
+    auto sender = lexec::write_env(lexec::coro::as_sender(task_token(starts)),
+                                   lexec::prop{lexec::get_stop_token, source.get_token()});
+    auto op = lexec::connect(std::move(sender), allocation_receiver{calls, error});
+    {
+        // The Task frame and operation already exist. Only stop_source's new is targeted.
+        auto const fail = lexec_test::fail_next_allocation{sizeof(co2::detail::StopState)};
+        lexec::start(op);
+    }
+    CHECK(starts == 0);
+    CHECK(calls == 1);
+    REQUIRE(error);
+    CHECK_THROWS_AS(std::rethrow_exception(error), std::bad_alloc);
 }

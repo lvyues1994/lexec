@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <new>
+#include <utility>
 
 #if defined(_MSC_VER)
 #include <malloc.h>
@@ -13,6 +14,7 @@
 namespace {
 
 std::atomic<std::size_t> allocations{0};
+thread_local std::size_t fail_size = 0;
 
 void *checked(void *const memory) {
     if (memory == nullptr) {
@@ -25,14 +27,22 @@ void *checked(void *const memory) {
     return memory;
 }
 
-void *counted_allocate(std::size_t const size) {
+void count_allocation(std::size_t const size) {
     allocations.fetch_add(1, std::memory_order_relaxed);
+    if (fail_size != 0 and size == fail_size) {
+        fail_size = 0;
+        checked(nullptr);
+    }
+}
+
+void *counted_allocate(std::size_t const size) {
+    count_allocation(size);
     return checked(std::malloc(size == 0 ? 1 : size));
 }
 
 // MSVC's CRT has no std::aligned_alloc, and its aligned blocks must be released with _aligned_free.
 void *counted_allocate(std::size_t const size, std::align_val_t const align) {
-    allocations.fetch_add(1, std::memory_order_relaxed);
+    count_allocation(size);
     auto const alignment = static_cast<std::size_t>(align);
     auto const bytes = size == 0 ? alignment : (size + alignment - 1) / alignment * alignment;
 #if defined(_MSC_VER)
@@ -53,6 +63,11 @@ void release_aligned(void *const memory) noexcept {
 } // namespace
 
 std::size_t lexec_test::allocation_count() noexcept { return allocations.load(std::memory_order_relaxed); }
+
+lexec_test::fail_next_allocation::fail_next_allocation(std::size_t const bytes) noexcept
+    : previous(std::exchange(fail_size, bytes)) {}
+
+lexec_test::fail_next_allocation::~fail_next_allocation() { fail_size = previous; }
 
 void *operator new(std::size_t const size) { return counted_allocate(size); }
 void *operator new[](std::size_t const size) { return counted_allocate(size); }

@@ -1,4 +1,5 @@
 #include "../support/test_receivers.hpp"
+#include "../support/test_senders.hpp"
 
 #include <lexec/coro/co2.hpp>
 #include <lexec/execution.hpp>
@@ -8,6 +9,7 @@
 #include <doctest/doctest.h>
 
 #include <exception>
+#include <memory>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -148,6 +150,28 @@ auto read_stop_token() CO2_BEG(co2::Task<bool>, (), lexec::coro::stop_token toke
 }
 CO2_END
 
+struct registration_failure {};
+
+struct throwing_token : lexec::inplace_stop_token {
+    template <class Fn>
+    struct callback_type {
+        explicit callback_type(throwing_token const &token, Fn fn) : registration(token, fn) {
+            // Keep a token, not a source, so stop_possible() observes the bridge's lifetime.
+            *token.observed = fn.source->get_token();
+            throw registration_failure{};
+        }
+
+        lexec::inplace_stop_callback<Fn> registration;
+    };
+
+    co2::stop_token *observed;
+};
+
+auto count_starts(std::shared_ptr<int> starts) CO2_BEG(co2::Task<>, (starts)) {
+    ++*starts;
+}
+CO2_END
+
 auto spin_until_stopped(co2::Scheduler &sch) CO2_BEG(co2::Task<int>, (sch), co2::stop_token token; int rounds{};) {
     CO2_AWAIT_SET(token, co2::getStopToken());
     while (not token.stop_requested()) {
@@ -275,6 +299,51 @@ TEST_CASE("a stop requested before a co2 Task starts as a sender reaches it at o
     auto const rounds = lexec::sync_wait(lexec::write_env(lexec::coro::as_sender(spin_until_stopped(pool)),
                                                           lexec::prop{lexec::get_stop_token, source.get_token()}));
     CHECK(std::get<0>(*rounds) == 0);
+}
+
+TEST_CASE("a co2 Task rolls back a failed stop callback registration before set_error") {
+    auto source = lexec::inplace_stop_source{};
+    auto observed = co2::stop_token{};
+    auto const starts = std::make_shared<int>(0);
+    auto sender = lexec::write_env(lexec::coro::as_sender(count_starts(starts)),
+                                   lexec::prop{lexec::get_stop_token, throwing_token{source.get_token(), &observed}});
+    CHECK(starts.use_count() == 2);
+
+    SUBCASE("the error handler sees the original failure and no live stop source") {
+        auto error = std::exception_ptr{};
+        auto released = false;
+        lexec::sync_wait(std::move(sender) | lexec::upon_error([&](std::exception_ptr e) noexcept {
+                             released = not observed.stop_possible();
+                             error = std::move(e);
+                         }));
+        CHECK(released);
+        REQUIRE(error);
+        CHECK_THROWS_AS(std::rethrow_exception(error), registration_failure);
+    }
+    SUBCASE("the receiver destroys the operation inside set_error") {
+        auto log = lexec_test::completion_log{};
+        lexec_test::start_destroyed_on_completion(std::move(sender), log);
+        CHECK(log.error_count == 1);
+        CHECK(log.total() == 1);
+    }
+    CHECK(*starts == 0);
+    CHECK(starts.use_count() == 1); // The unstarted frame was reclaimed.
+    CHECK(observed != co2::stop_token{});
+    source.request_stop();
+    CHECK_FALSE(observed.stop_requested());
+}
+
+TEST_CASE("a forwarded stop can destroy the co2 Task operation inside the callback") {
+    auto source = lexec::inplace_stop_source{};
+    auto log = lexec_test::completion_log{};
+    auto task = await_error(lexec_test::until_stopped_sender{});
+    lexec_test::start_destroyed_on_completion(
+        lexec::write_env(lexec::coro::as_sender(std::move(task)), lexec::prop{lexec::get_stop_token, source.get_token()}),
+        log);
+    CHECK(log.total() == 0);
+    source.request_stop();
+    CHECK(log.stopped_count == 1);
+    CHECK(log.total() == 1);
 }
 
 // Completions race with await_suspend on other threads; TSan checks the handshake.

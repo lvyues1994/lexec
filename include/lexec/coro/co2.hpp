@@ -342,8 +342,8 @@ private:
     holding holds = holding::nothing;
 };
 
-// A co2 Task run as an operation. The operation holds a handwritten co2 frame that the
-// Task's final transfer resumes, so nothing is allocated besides the Task's own frame.
+// A co2 Task run as an operation. Its final transfer resumes a handwritten frame
+// embedded in the operation, so the continuation needs no allocation.
 template <class T, class Rcvr>
 struct task_operation {
     using operation_state_concept = operation_state_t;
@@ -367,36 +367,52 @@ struct task_operation {
 
     task_operation(task_operation &&) = delete;
 
-    ~task_operation() {
-        if constexpr (forwards_stop) {
-            if (callback_alive) {
-                callback().~forward_callback();
+    ~task_operation() { reset_bridge(); }
+
+    void start() & noexcept {
+        auto root = ::co2::stop_token{};
+        if constexpr (std::is_same_v<receiver_token, stop_token>) {
+            root = lexec::get_stop_token(lexec::get_env(rcvr)).token;
+        } else if constexpr (forwards_stop) {
+            try {
+                root = bridge_stop();
+            } catch (...) {
+                reset_bridge();
+                lexec::set_error(static_cast<Rcvr &&>(rcvr), std::current_exception());
+                return;
             }
-            if (bridged) {
-                source().~stop_source();
-            }
+        }
+        // Starting the Task may transfer to finish and destroy this operation inline.
+        ::co2::detail::TaskAccess::start(task, frame.handle(), static_cast<::co2::stop_token &&>(root));
+    }
+
+private:
+    ::co2::stop_token bridge_stop() {
+        auto const token = lexec::get_stop_token(lexec::get_env(rcvr));
+        if (not token.stop_possible()) {
+            return {};
+        }
+        ::new (static_cast<void *>(source_storage)) ::co2::stop_source();
+        bridged = true;
+        ::new (static_cast<void *>(callback_storage)) forward_callback(token, forward_stop{&source()});
+        callback_alive = true;
+        return source().get_token();
+    }
+
+    void reset_callback() noexcept {
+        if (callback_alive) {
+            callback_alive = false;
+            callback().~forward_callback();
         }
     }
 
-    void start() & noexcept { ::co2::detail::TaskAccess::start(task, frame.handle(), root_token()); }
-
-private:
-    ::co2::stop_token root_token() noexcept {
-        auto const token = lexec::get_stop_token(lexec::get_env(rcvr));
-        if constexpr (std::is_same_v<receiver_token, stop_token>) {
-            return token.token;
-        } else if constexpr (forwards_stop) {
-            if (not token.stop_possible()) {
-                return {};
+    void reset_bridge() noexcept {
+        if constexpr (forwards_stop) {
+            reset_callback();
+            if (bridged) {
+                bridged = false;
+                source().~stop_source();
             }
-            ::new (static_cast<void *>(source_storage)) ::co2::stop_source();
-            bridged = true;
-            ::new (static_cast<void *>(callback_storage)) forward_callback(token, forward_stop{&source()});
-            callback_alive = true;
-            return source().get_token();
-        } else {
-            static_cast<void>(token);
-            return {};
         }
     }
 
@@ -404,10 +420,7 @@ private:
     // The receiver's stop requests stop reaching the Task before the receiver completes.
     static void finish(task_operation &self) noexcept {
         if constexpr (forwards_stop) {
-            if (self.callback_alive) {
-                self.callback().~forward_callback();
-                self.callback_alive = false;
-            }
+            self.reset_callback();
         }
         if (::co2::detail::TaskAccess::hasError(self.task)) {
             try {
