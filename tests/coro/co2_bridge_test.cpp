@@ -9,6 +9,7 @@
 
 #include <doctest/doctest.h>
 
+#include <atomic>
 #include <exception>
 #include <memory>
 #include <ostream>
@@ -479,6 +480,27 @@ TEST_CASE("a forwarded stop can destroy the co2 Task operation inside the callba
         log);
     CHECK(log.total() == 0);
     source.request_stop();
+    CHECK(log.stopped_count == 1);
+    CHECK(log.total() == 1);
+}
+
+TEST_CASE("a native co2 stop on another thread can destroy the awaiting Task operation") {
+    auto source = co2::stop_source{};
+    auto const env = lexec::prop{lexec::get_stop_token, lexec::coro::stop_token{source.get_token()}};
+    auto task = await_error(lexec_test::until_stopped_sender{});
+    auto log = lexec_test::completion_log{};
+
+    // Only delay the request. A release/acquire gate would hide writes after registration from TSan.
+    auto ready = std::atomic<bool>{false};
+    auto requester = std::thread{[&source, &ready] {
+        while (not ready.load(std::memory_order_relaxed)) {
+            std::this_thread::yield();
+        }
+        source.request_stop();
+    }};
+    lexec_test::start_destroyed_on_completion(lexec::write_env(lexec::coro::as_sender(std::move(task)), env), log);
+    ready.store(true, std::memory_order_relaxed);
+    requester.join();
     CHECK(log.stopped_count == 1);
     CHECK(log.total() == 1);
 }

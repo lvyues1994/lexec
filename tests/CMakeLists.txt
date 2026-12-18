@@ -59,7 +59,7 @@ if(LEXEC_WITH_CO2 AND NOT LEXEC_DISABLE_EXCEPTIONS)
     else()
         FetchContent_Declare(co2
             GIT_REPOSITORY https://github.com/lvyues1994/coro.git
-            GIT_TAG fe59e19304cca91740f55cd48e44ebcbfae7a639
+            GIT_TAG 94abaa2ed0a8b98fd0dc4efb950a9fbd5bc3c8e4
             SYSTEM)
         FetchContent_MakeAvailable(co2)
 
