@@ -62,18 +62,13 @@ protected:
 
 } // namespace detail
 
-// A callback may destroy the source whose request_stop() is running it; request_stop()
-// then returns without touching the source again. Operations that forward stop requests
-// to a source of their own rely on this: their children may complete them, and so have
-// them destroyed, inside the forwarded request.
+// A forwarded request can complete the operation that owns this source. Once its
+// callbacks are unregistered, even another thread may destroy it before we return.
 struct inplace_stop_source {
     inplace_stop_source() noexcept = default;
     inplace_stop_source(inplace_stop_source &&) = delete;
     ~inplace_stop_source() {
         assert(callbacks == nullptr and "inplace_stop_source destroyed with registered callbacks");
-        if (destroyed_during_callback != nullptr) {
-            *destroyed_during_callback = true;
-        }
     }
 
     inplace_stop_token get_token() const noexcept;
@@ -97,13 +92,15 @@ private:
 
     static constexpr std::uint8_t kStopRequestedFlag = 1;
     static constexpr std::uint8_t kLockedFlag = 2;
+    static constexpr std::uint8_t kRelockingFlag = 4;
 
-    // `callbacks` and `notifying_thread` are only accessed while kLockedFlag is held.
+    // `callbacks`, `notifying_thread` and `handoff` are protected by kLockedFlag.
     mutable std::atomic<std::uint8_t> state{0};
     mutable detail::inplace_stop_callback_base *callbacks = nullptr;
     std::thread::id notifying_thread;
-    // Set while request_stop() runs callbacks, on whose thread alone the source may go.
-    bool *destroyed_during_callback = nullptr;
+    // Only while there are successors: the notifier and the last unlink compete
+    // for the right to re-lock, using a flag on the notifier's stack.
+    mutable std::atomic_flag *handoff = nullptr;
 };
 
 struct inplace_stop_token {
@@ -203,31 +200,33 @@ inline bool inplace_stop_source::request_stop() noexcept {
         return false;
     }
     notifying_thread = std::this_thread::get_id();
-    auto destroyed = false;
-    destroyed_during_callback = &destroyed;
     while (callbacks != nullptr) {
         auto *const callback = callbacks;
         callback->prev_ptr = nullptr;
         callbacks = callback->next;
-        if (callbacks != nullptr) {
+        auto const last = callbacks == nullptr;
+        std::atomic_flag claimed = ATOMIC_FLAG_INIT;
+        if (not last) {
             callbacks->prev_ptr = &callbacks;
+            handoff = &claimed;
         }
-        state.store(kStopRequestedFlag, std::memory_order_release);
+        unlock_state(kStopRequestedFlag);
 
         auto removed_during_callback = false;
         callback->removed_during_callback = &removed_during_callback;
         callback->execute();
-        if (destroyed) {
-            return true;
-        }
         if (not removed_during_callback) {
             callback->removed_during_callback = nullptr;
             callback->callback_completed.store(true, std::memory_order_release);
         }
+        // Only stack storage is safe now, unless we win the handoff.
+        if (last or claimed.test_and_set(std::memory_order_acq_rel)) {
+            return true;
+        }
         lock_state();
+        handoff = nullptr;
     }
-    destroyed_during_callback = nullptr;
-    state.store(kStopRequestedFlag, std::memory_order_release);
+    unlock_state(kStopRequestedFlag);
     return true;
 }
 
@@ -285,7 +284,19 @@ inline void inplace_stop_source::remove_callback(detail::inplace_stop_callback_b
         if (callback->next != nullptr) {
             callback->next->prev_ptr = callback->prev_ptr;
         }
-        unlock_state(old_state);
+        auto *const claimed = callbacks == nullptr ? std::exchange(handoff, nullptr) : nullptr;
+        if (claimed == nullptr or not claimed->test_and_set(std::memory_order_acq_rel)) {
+            unlock_state(old_state);
+            return;
+        }
+        // The notifier already claimed re-entry after returning from user code.
+        // Keep the source alive, but release the lock so it can see the empty list
+        // and clear kRelockingFlag on its final unlock.
+        unlock_state(kStopRequestedFlag | kRelockingFlag);
+        auto spin = detail::spin_wait{};
+        while ((state.load(std::memory_order_acquire) & kRelockingFlag) != 0) {
+            spin.wait();
+        }
         return;
     }
     auto const notifier = notifying_thread;

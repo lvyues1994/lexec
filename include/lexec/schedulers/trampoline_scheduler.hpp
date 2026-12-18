@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 namespace lexec {
 
@@ -40,9 +41,9 @@ struct trampoline_limits {
 
 inline constexpr trampoline_limits default_trampoline_limits{16, 4096};
 
-// The outermost trampolined run on a thread, whose limits hold for every run nested in
-// it. Depth and stack use count from where the run in progress began: the outermost
-// run itself, or the queued task it is running.
+// The outermost trampolined run in this thread's current wait scope. Its limits
+// apply to all nested runs. Depth and stack use count from the start of the
+// outermost run itself, or of the queued task it is running.
 struct trampoline_frame {
     trampoline_limits limits;
     std::uintptr_t base;
@@ -52,6 +53,17 @@ struct trampoline_frame {
 };
 
 inline thread_local trampoline_frame *current_trampoline = nullptr;
+
+// A blocking wait cannot unwind to the caller's queue. Let work inside the wait
+// start its own trampoline, leaving the caller's frame and queue untouched.
+struct trampoline_suspension {
+    trampoline_suspension() noexcept : outer(std::exchange(current_trampoline, nullptr)) {}
+    trampoline_suspension(trampoline_suspension &&) = delete;
+    ~trampoline_suspension() { current_trampoline = outer; }
+
+private:
+    trampoline_frame *const outer;
+};
 
 inline std::uintptr_t stack_address(void const *const local) noexcept { return reinterpret_cast<std::uintptr_t>(local); }
 

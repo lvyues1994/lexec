@@ -25,6 +25,7 @@
 #include <lexec/core/scheduler.hpp>
 #include <lexec/core/sender.hpp>
 #include <lexec/detail/config.hpp>
+#include <lexec/detail/exception_ptr.hpp>
 #include <lexec/detail/meta.hpp>
 #include <lexec/stop_token.hpp>
 
@@ -36,7 +37,6 @@
 #include <cstddef>
 #include <exception>
 #include <new>
-#include <system_error>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -74,13 +74,12 @@ struct stop_callback : private ::co2::stop_callback<Fn> {
     using callback_type = Fn;
 
     template <class Init, std::enable_if_t<std::is_constructible_v<Fn, Init>, int> = 0>
-    explicit stop_callback(stop_token const &token, Init &&init) noexcept(std::is_nothrow_constructible_v<Fn, Init>)
-        : ::co2::stop_callback<Fn>(token.token, static_cast<Init &&>(init)) {}
+    explicit stop_callback(stop_token const &token_, Init &&init) noexcept(std::is_nothrow_constructible_v<Fn, Init>)
+        : ::co2::stop_callback<Fn>(token_.token, static_cast<Init &&>(init)) {}
 };
 
 namespace detail {
 
-using lexec::detail::remove_cvref_t;
 using lexec::detail::type_list;
 
 // A handwritten co2 frame: the target of a Task's final transfer, or the handle a co2
@@ -152,17 +151,6 @@ template <class Sndr>
 using awaited_value_t = typename awaited_value<lexec::detail::gather_signatures_t<
     set_value_t, completion_signatures_of_t<Sndr, awaiter_env>, type_list, type_list>>::type;
 
-template <class E>
-std::exception_ptr as_exception_ptr(E &&error) noexcept {
-    if constexpr (std::is_same_v<remove_cvref_t<E>, std::exception_ptr>) {
-        return static_cast<E &&>(error);
-    } else if constexpr (std::is_same_v<remove_cvref_t<E>, std::error_code>) {
-        return std::make_exception_ptr(std::system_error(error));
-    } else {
-        return std::make_exception_ptr(static_cast<E &&>(error));
-    }
-}
-
 template <class Sndr>
 struct sender_awaiter;
 
@@ -186,7 +174,7 @@ struct awaiter_receiver {
 
     template <class E>
     void set_error(E &&error) && noexcept {
-        awaiter->complete_with_error(as_exception_ptr(static_cast<E &&>(error)));
+        awaiter->complete_with_error(lexec::detail::as_exception_ptr(static_cast<E &&>(error)));
     }
 
     void set_stopped() && noexcept { awaiter->complete(sender_awaiter<Sndr>::outcome_kind::stopped); }
@@ -354,8 +342,8 @@ private:
     holding holds = holding::nothing;
 };
 
-// A co2 Task run as an operation. The operation holds a handwritten co2 frame that the
-// Task's final transfer resumes, so nothing is allocated besides the Task's own frame.
+// A co2 Task run as an operation. Its final transfer resumes a handwritten frame
+// embedded in the operation, so the continuation needs no allocation.
 template <class T, class Rcvr>
 struct task_operation {
     using operation_state_concept = operation_state_t;
@@ -379,36 +367,52 @@ struct task_operation {
 
     task_operation(task_operation &&) = delete;
 
-    ~task_operation() {
-        if constexpr (forwards_stop) {
-            if (callback_alive) {
-                callback().~forward_callback();
+    ~task_operation() { reset_bridge(); }
+
+    void start() & noexcept {
+        auto root = ::co2::stop_token{};
+        if constexpr (std::is_same_v<receiver_token, stop_token>) {
+            root = lexec::get_stop_token(lexec::get_env(rcvr)).token;
+        } else if constexpr (forwards_stop) {
+            try {
+                root = bridge_stop();
+            } catch (...) {
+                reset_bridge();
+                lexec::set_error(static_cast<Rcvr &&>(rcvr), std::current_exception());
+                return;
             }
-            if (bridged) {
-                source().~stop_source();
-            }
+        }
+        // Starting the Task may transfer to finish and destroy this operation inline.
+        ::co2::detail::TaskAccess::start(task, frame.handle(), static_cast<::co2::stop_token &&>(root));
+    }
+
+private:
+    ::co2::stop_token bridge_stop() {
+        auto const token = lexec::get_stop_token(lexec::get_env(rcvr));
+        if (not token.stop_possible()) {
+            return {};
+        }
+        ::new (static_cast<void *>(source_storage)) ::co2::stop_source();
+        bridged = true;
+        ::new (static_cast<void *>(callback_storage)) forward_callback(token, forward_stop{&source()});
+        callback_alive = true;
+        return source().get_token();
+    }
+
+    void reset_callback() noexcept {
+        if (callback_alive) {
+            callback_alive = false;
+            callback().~forward_callback();
         }
     }
 
-    void start() & noexcept { ::co2::detail::TaskAccess::start(task, frame.handle(), root_token()); }
-
-private:
-    ::co2::stop_token root_token() noexcept {
-        auto const token = lexec::get_stop_token(lexec::get_env(rcvr));
-        if constexpr (std::is_same_v<receiver_token, stop_token>) {
-            return token.token;
-        } else if constexpr (forwards_stop) {
-            if (not token.stop_possible()) {
-                return {};
+    void reset_bridge() noexcept {
+        if constexpr (forwards_stop) {
+            reset_callback();
+            if (bridged) {
+                bridged = false;
+                source().~stop_source();
             }
-            ::new (static_cast<void *>(source_storage)) ::co2::stop_source();
-            bridged = true;
-            ::new (static_cast<void *>(callback_storage)) forward_callback(token, forward_stop{&source()});
-            callback_alive = true;
-            return source().get_token();
-        } else {
-            static_cast<void>(token);
-            return {};
         }
     }
 
@@ -416,10 +420,7 @@ private:
     // The receiver's stop requests stop reaching the Task before the receiver completes.
     static void finish(task_operation &self) noexcept {
         if constexpr (forwards_stop) {
-            if (self.callback_alive) {
-                self.callback().~forward_callback();
-                self.callback_alive = false;
-            }
+            self.reset_callback();
         }
         if (::co2::detail::TaskAccess::hasError(self.task)) {
             try {
@@ -582,14 +583,60 @@ coro::scheduler detail::schedule_attrs::query(get_completion_scheduler_t<Tag>, E
 
 } // namespace lexec::coro
 
-namespace lexec::detail {
+namespace lexec {
 
-// Found by argument-dependent lookup from co2's co_await, which C++14 spells
-// operator_co_await: every sender whose type lexec defines is awaitable in a co2 coroutine.
-template <class Sndr, std::enable_if_t<is_sender_v<Sndr>, int> = 0>
-coro::detail::sender_awaiter<std::decay_t<Sndr>> operator_co_await(Sndr &&sndr) noexcept(
-    std::is_nothrow_constructible_v<std::decay_t<Sndr>, Sndr>) {
-    return coro::detail::sender_awaiter<std::decay_t<Sndr>>{static_cast<Sndr &&>(sndr)};
+// Keep the bridge independent of the algorithm, scheduler and type-erasure headers.
+template <class, class> class any_sender;
+
+namespace detail {
+
+struct inline_sender;
+struct parallel_sender;
+struct pool_sender;
+struct run_loop_sender;
+struct trampoline_sender;
+template <class, class, class...> struct basic_sender;
+template <class, class> struct any_schedule_sender;
+template <class, class> struct associate_sender;
+template <class> struct future_sender;
+template <class> struct join_sender;
+template <class> struct stop_when_sender;
+template <bool, bool, class, class, class> struct parallel_bulk_sender;
+template <bool, class, class, class> struct pool_bulk_sender;
+
+// Match the outer type, not just is_sender_v: ADL also finds us for a foreign
+// sender<decltype(lexec::just(1))>, whose own operator_co_await must win.
+template <class Sndr>
+inline constexpr bool enable_co2_adl_v =
+    is_one_of_v<Sndr, inline_sender, parallel_sender, pool_sender, run_loop_sender, trampoline_sender,
+                coro::detail::schedule_sender>;
+template <class... Ts> inline constexpr bool enable_co2_adl_v<basic_sender<Ts...>> = true;
+template <class... Ts> inline constexpr bool enable_co2_adl_v<any_sender<Ts...>> = true;
+template <class... Ts> inline constexpr bool enable_co2_adl_v<any_schedule_sender<Ts...>> = true;
+template <class... Ts> inline constexpr bool enable_co2_adl_v<associate_sender<Ts...>> = true;
+template <class T> inline constexpr bool enable_co2_adl_v<future_sender<T>> = true;
+template <class T> inline constexpr bool enable_co2_adl_v<join_sender<T>> = true;
+template <class T> inline constexpr bool enable_co2_adl_v<stop_when_sender<T>> = true;
+template <bool C, bool P, class... Ts> inline constexpr bool enable_co2_adl_v<parallel_bulk_sender<C, P, Ts...>> = true;
+template <bool C, class... Ts> inline constexpr bool enable_co2_adl_v<pool_bulk_sender<C, Ts...>> = true;
+template <class T> inline constexpr bool enable_co2_adl_v<coro::task_sender<T>> = true;
+
+template <class Sndr, std::enable_if_t<enable_co2_adl_v<remove_cvref_t<Sndr>>, int> = 0>
+auto operator_co_await(Sndr &&sndr) noexcept(std::is_nothrow_constructible_v<std::decay_t<Sndr>, Sndr>)
+    -> decltype(coro::as_awaitable(static_cast<Sndr &&>(sndr))) {
+    return coro::as_awaitable(static_cast<Sndr &&>(sndr));
 }
 
-} // namespace lexec::detail
+} // namespace detail
+
+// A sender and its template arguments can associate several of these namespaces.
+// Expose the same function in each so co2's ADL sees only one candidate.
+using detail::operator_co_await;
+namespace coro {
+using lexec::detail::operator_co_await;
+namespace detail {
+using lexec::detail::operator_co_await;
+} // namespace detail
+} // namespace coro
+
+} // namespace lexec

@@ -163,20 +163,18 @@ template <class Sigs>
 struct spawn_future_state_base {
     using results_type = typename future_results<Sigs>::type;
 
-    // While `cancelling`, try_cancel owns what comes of a completion or a consumer: the
-    // spawned operation may complete inside the stop request it makes.
-    enum : unsigned char { completed = 1, consumed = 2, stopped = 4, abandoned = 8, cancelling = 16 };
+    // A stop wins only if both consumption and the stop attempt precede completion.
+    // `cancelling` keeps the state alive and defers delivery across request_stop().
+    enum : unsigned char { completed = 1, consumed = 2, stop_attempted = 4, abandoned = 8, cancelling = 16 };
 
     // The spawned operation has finished and the result is stored.
     void complete() noexcept {
         auto const previous = flags.fetch_or(completed, std::memory_order_acq_rel);
-        if ((previous & abandoned) != 0) {
+        auto const stop_won = (previous & (consumed | stop_attempted)) == (consumed | stop_attempted);
+        if ((previous & abandoned) != 0 or stop_won) {
             destroy();
         } else if ((previous & (consumed | cancelling)) == consumed) {
-            if ((previous & stopped) == 0) {
-                consumer->deliver(consumer, result);
-            }
-            destroy();
+            deliver_and_destroy();
         }
     }
 
@@ -188,34 +186,33 @@ struct spawn_future_state_base {
             return;
         }
         if ((previous & completed) != 0) {
-            waiting.deliver(&waiting, result);
-            destroy();
-        } else if ((previous & stopped) != 0) {
+            deliver_and_destroy();
+        } else if ((previous & stop_attempted) != 0) {
             waiting.stop(&waiting);
         }
     }
 
-    // A stop request from the consumer's callback, which runs at most once: true if the
-    // consumer is registered and is to complete with stopped itself.
-    bool try_cancel() noexcept {
+    // Called at most once, possibly during callback construction, before consume().
+    void try_cancel(future_consumer<Sigs> &waiting) noexcept {
         auto const before = flags.fetch_or(cancelling, std::memory_order_acq_rel);
         if ((before & (completed | consumed)) == (completed | consumed)) {
-            // The result is being delivered, once this callback returns.
-            return false;
+            // Delivery was already claimed and is waiting to unregister this callback.
+            return;
         }
         if ((before & completed) == 0) {
             request_stop();
         }
-        // Clears `cancelling`, set above, and sets `stopped`, which only this call sets.
-        auto const previous = flags.fetch_xor(cancelling | stopped, std::memory_order_acq_rel);
+        // Attempt the stop only now: request_stop() itself may have produced a result.
+        auto const previous = flags.fetch_xor(cancelling | stop_attempted, std::memory_order_acq_rel);
         if ((previous & consumed) == 0) {
-            // consume() is still to come and finds the result or the stop.
-            return false;
+            return;
         }
         if ((previous & completed) != 0) {
-            destroy();
+            deliver_and_destroy();
+        } else {
+            // complete() may already have freed *this. Use only the consumer operation.
+            waiting.stop(&waiting);
         }
-        return true;
     }
 
     // The future was dropped: the operation is asked to stop and cleans up on finishing.
@@ -235,6 +232,11 @@ protected:
     virtual void request_stop() noexcept = 0;
 
 private:
+    void deliver_and_destroy() noexcept {
+        consumer->deliver(consumer, result);
+        destroy();
+    }
+
     std::atomic<unsigned char> flags{0};
     future_consumer<Sigs> *consumer = nullptr;
 };
@@ -331,11 +333,7 @@ struct future_operation final : future_consumer<Sigs> {
     using state_type = spawn_future_state_base<Sigs>;
 
     struct cancel {
-        void operator()() noexcept {
-            if (op->state->try_cancel()) {
-                op->finish_stopped();
-            }
-        }
+        void operator()() noexcept { op->state->try_cancel(*op); }
 
         future_operation *op;
     };
@@ -362,11 +360,6 @@ struct future_operation final : future_consumer<Sigs> {
         state->consume(*this);
     }
 
-    void finish_stopped() noexcept {
-        drop_callback();
-        lexec::set_stopped(static_cast<Rcvr &&>(rcvr));
-    }
-
 private:
     void drop_callback() noexcept {
         if constexpr (not is_unstoppable_token_v<stop_token_type>) {
@@ -388,7 +381,9 @@ private:
     }
 
     static void deliver_stopped(future_consumer<Sigs> *const consumer) noexcept {
-        static_cast<future_operation *>(consumer)->finish_stopped();
+        auto &self = *static_cast<future_operation *>(consumer);
+        self.drop_callback();
+        lexec::set_stopped(static_cast<Rcvr &&>(self.rcvr));
     }
 
     Rcvr rcvr;

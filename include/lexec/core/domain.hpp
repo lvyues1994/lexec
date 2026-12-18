@@ -16,15 +16,25 @@ using tag_of_t = typename detail::remove_cvref_t<Sndr>::tag_type;
 
 namespace detail {
 
+template <class Provider, class Tag, class Sndr, class... Env>
+using own_transform_result_t =
+    decltype(std::declval<Provider>().transform_sender(Tag{}, std::declval<Sndr>(), std::declval<Env const &>()...));
+
 template <class Tag, class Sndr, class... Env>
-using tag_transform_result_t =
-    decltype(std::declval<tag_of_t<Sndr>>().transform_sender(Tag{}, std::declval<Sndr>(), std::declval<Env const &>()...));
+using tag_transform_result_t = own_transform_result_t<tag_of_t<Sndr>, Tag, Sndr, Env...>;
+
+template <class Provider, class Tag, class Sndr, class... Env>
+constexpr decltype(auto) invoke_transform(Sndr &&sndr, Env const &...env) noexcept(
+    noexcept(Provider{}.transform_sender(Tag{}, static_cast<Sndr &&>(sndr), env...))) {
+    // GCC 11 moves a static member's prvalue result when called through a temporary.
+    auto provider = Provider{};
+    return static_cast<Provider &&>(provider).transform_sender(Tag{}, static_cast<Sndr &&>(sndr), env...);
+}
 
 template <class Tag, class Sndr, class... Env>
 constexpr bool is_nothrow_default_transform() noexcept {
     if constexpr (is_detected_v<tag_transform_result_t, Tag, Sndr, Env...>) {
-        return noexcept(
-            std::declval<tag_of_t<Sndr>>().transform_sender(Tag{}, std::declval<Sndr>(), std::declval<Env const &>()...));
+        return noexcept(detail::invoke_transform<tag_of_t<Sndr>, Tag>(std::declval<Sndr>(), std::declval<Env const &>()...));
     } else {
         return std::is_lvalue_reference_v<Sndr> or std::is_nothrow_constructible_v<remove_cvref_t<Sndr>, Sndr>;
     }
@@ -39,7 +49,7 @@ struct default_domain {
         detail::is_nothrow_default_transform<Tag, Sndr, Env...>()) {
         static_assert(sizeof...(Env) <= 1, "transform_sender accepts at most one environment");
         if constexpr (detail::is_detected_v<detail::tag_transform_result_t, Tag, Sndr, Env...>) {
-            return tag_of_t<Sndr>{}.transform_sender(Tag{}, static_cast<Sndr &&>(sndr), env...);
+            return detail::invoke_transform<tag_of_t<Sndr>, Tag>(static_cast<Sndr &&>(sndr), env...);
         } else {
             // A prvalue for an rvalue sender, so the result never refers to a temporary.
             return static_cast<Sndr>(static_cast<Sndr &&>(sndr));
@@ -48,10 +58,6 @@ struct default_domain {
 };
 
 namespace detail {
-
-template <class Domain, class Tag, class Sndr, class Env>
-using own_transform_result_t =
-    decltype(std::declval<Domain>().transform_sender(Tag{}, std::declval<Sndr>(), std::declval<Env const &>()));
 
 template <class Domain, class Tag, class Sndr, class Env, bool = is_detected_v<own_transform_result_t, Domain, Tag, Sndr, Env>>
 inline constexpr bool agrees_with_default_v = true;
@@ -132,7 +138,7 @@ constexpr auto find_scheduler_domain() noexcept {
     if constexpr (is_detected_v<completion_scheduler_result_t, Tag, Attrs, Envs...>) {
         using scheduler = completion_scheduler_result_t<Tag, Attrs, Envs...>;
         if constexpr (has_try_query_v<scheduler, get_completion_domain_t<set_value_t>, Envs const &...>) {
-            return type_identity<try_query_result_t<get_completion_domain_t<set_value_t>, scheduler, Envs...>>{};
+            return type_identity<try_query_result_t<get_completion_domain_t<set_value_t>, scheduler, Envs const &...>>{};
         } else {
             return domain_not_found<Tag>{};
         }
@@ -143,8 +149,10 @@ constexpr auto find_scheduler_domain() noexcept {
 
 template <class Tag, class Attrs, class... Envs>
 constexpr auto find_completion_domain() noexcept {
-    if constexpr (has_try_query_v<Attrs, get_completion_domain_t<Tag>, Envs const &...>) {
-        return type_identity<try_query_result_t<get_completion_domain_t<Tag>, Attrs, Envs...>>{};
+    // Preserve borrowed vs. owned when an adaptor computes its children's
+    // environments. This is type-only; the query never consumes an environment.
+    if constexpr (has_try_query_v<Attrs, get_completion_domain_t<Tag>, stored_env_t<Envs> const &&...>) {
+        return type_identity<try_query_result_t<get_completion_domain_t<Tag>, Attrs, stored_env_t<Envs> const &&...>>{};
     } else if constexpr (std::is_void_v<Tag>) {
         return find_completion_domain<set_value_t, Attrs, Envs...>();
     } else if constexpr (not std::is_same_v<decltype(find_scheduler_domain<Tag, Attrs, Envs...>()), domain_not_found<Tag>>) {
@@ -197,7 +205,7 @@ struct get_completion_domain_t {
                   "get_completion_domain requires a completion tag or no tag");
 
     template <class Attrs, class... Envs, class Domain = detail::completion_domain_type_t<Tag, Attrs, Envs...>>
-    constexpr Domain operator()(Attrs const &, Envs const &...) const noexcept {
+    constexpr Domain operator()(Attrs const &, Envs &&...) const noexcept {
         static_assert(sizeof...(Envs) <= 1, "get_completion_domain accepts at most one environment");
         return Domain{};
     }

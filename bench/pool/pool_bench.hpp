@@ -50,9 +50,11 @@ void round_trip_latency(thread_pool &pool, int const iterations) {
 // complete gives tasks per second. The operations are built in place, never allocated
 // one by one.
 void submit_throughput(thread_pool &pool, int const submitters, std::int64_t const per_submitter) {
+    auto const setup_begin = clock_type::now();
     auto const scheduler = pool.get_scheduler();
     using operation = decltype(ex::connect(ex::schedule(scheduler), count_down_receiver{nullptr}));
     auto remaining = std::atomic<std::int64_t>{submitters * per_submitter};
+    auto ready = std::atomic<int>{0};
     auto go = std::atomic<bool>{false};
     auto storage = std::vector<std::unique_ptr<std::aligned_storage_t<sizeof(operation), alignof(operation)>[]>>();
     for (auto s = 0; s < submitters; ++s) {
@@ -65,12 +67,17 @@ void submit_throughput(thread_pool &pool, int const submitters, std::int64_t con
             for (auto i = std::int64_t{0}; i < per_submitter; ++i) {
                 ::new (static_cast<void *>(&slots[i])) operation(ex::connect(ex::schedule(scheduler), count_down_receiver{&remaining}));
             }
+            ready.fetch_add(1, std::memory_order_release);
             while (not go.load(std::memory_order_acquire)) {
             }
             for (auto i = std::int64_t{0}; i < per_submitter; ++i) {
                 ex::start(*std::launder(reinterpret_cast<operation *>(&slots[i])));
             }
         });
+    }
+    // The final increment belongs to every submitter's release sequence.
+    while (ready.load(std::memory_order_acquire) != submitters) {
+        std::this_thread::yield();
     }
     auto const begin = clock_type::now();
     go.store(true, std::memory_order_release);
@@ -87,8 +94,9 @@ void submit_throughput(thread_pool &pool, int const submitters, std::int64_t con
             std::launder(reinterpret_cast<operation *>(&slots[i]))->~operation();
         }
     }
-    std::printf("throughput submitters=%d tasks_per_second=%.3g\n", submitters,
-                static_cast<double>(submitters * per_submitter) / seconds);
+    auto const setup_ms = std::chrono::duration<double, std::milli>(begin - setup_begin).count();
+    std::printf("throughput submitters=%d tasks_per_second=%.3g setup_ms=%.3f\n", submitters,
+                static_cast<double>(submitters * per_submitter) / seconds, setup_ms);
 }
 
 // A task on the pool schedules eight children on the pool and waits for all of them.

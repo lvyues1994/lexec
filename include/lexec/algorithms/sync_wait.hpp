@@ -7,14 +7,14 @@
 #include <lexec/core/sender.hpp>
 #include <lexec/core/sender_traits.hpp>
 #include <lexec/detail/config.hpp>
+#include <lexec/detail/exception_ptr.hpp>
 #include <lexec/detail/meta.hpp>
 #include <lexec/schedulers/run_loop.hpp>
+#include <lexec/schedulers/trampoline_scheduler.hpp>
 
 #include <exception>
 #include <optional>
-#include <system_error>
 #include <tuple>
-#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -77,19 +77,6 @@ struct sync_wait_state {
 #endif
 };
 
-#if LEXEC_HAS_EXCEPTIONS
-template <class E>
-std::exception_ptr as_exception_ptr(E &&e) noexcept {
-    if constexpr (std::is_same_v<std::decay_t<E>, std::exception_ptr>) {
-        return static_cast<E &&>(e);
-    } else if constexpr (std::is_same_v<std::decay_t<E>, std::error_code>) {
-        return std::make_exception_ptr(std::system_error(e));
-    } else {
-        return std::make_exception_ptr(static_cast<E &&>(e));
-    }
-}
-#endif
-
 // The values go straight into the result: as its tuple for sync_wait, and for
 // sync_wait_with_variant as the alternative of its variant that holds them.
 template <class Result, bool InVariant>
@@ -128,7 +115,7 @@ struct sync_wait_receiver {
     template <class E>
     void set_error(E &&e) && noexcept {
 #if LEXEC_HAS_EXCEPTIONS
-        state->error = as_exception_ptr(static_cast<E &&>(e));
+        state->error = detail::as_exception_ptr(static_cast<E &&>(e));
         state->loop.finish();
 #else
         static_cast<void>(e);
@@ -148,6 +135,7 @@ struct sync_wait_receiver {
 // optimization for deduced return types, which would move the result once more.
 template <class Result, bool InVariant, class Sndr>
 Result run_sync_wait(Sndr &&sndr) {
+    auto const suspended = trampoline_suspension{};
     auto state = sync_wait_state{};
     auto result = Result{};
     auto op = lexec::connect(static_cast<Sndr &&>(sndr), sync_wait_receiver<Result, InVariant>{&state, &result});

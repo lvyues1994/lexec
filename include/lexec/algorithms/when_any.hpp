@@ -130,9 +130,8 @@ struct when_any_impls : default_impls {
 
     template <class Index, class State, class Rcvr>
     static constexpr auto get_env(Index, State const &state, Rcvr const &rcvr) noexcept
-        -> env<when_all_stop_env, fwd_env_t<env_of_t<Rcvr const &>>> {
-        return env<when_all_stop_env, fwd_env_t<env_of_t<Rcvr const &>>>{when_all_stop_env{&state.stop_source},
-                                                                          make_fwd_env(lexec::get_env(rcvr))};
+        -> when_all_child_env_t<env_of_t<Rcvr>> {
+        return detail::join_fwd_env([&state] { return when_all_stop_env{&state.stop_source}; }, rcvr);
     }
 
     template <class Sndr, class Rcvr>

@@ -91,6 +91,12 @@ struct my_sender {
 
 签名依赖环境的 sender 声明 `template <class Self, class... Env> static auto get_completion_signatures() -> completion_signatures<...>;`，只有声明，供 `decltype` 使用。
 
+`transform_sender(sndr, env)` 先在完成域做 `set_value_t` 变换，再把实际结果交给启动域做 `start_t` 变换。每步优先用域的定制，否则用算法标签的定制。命中就调用一次，哪怕只把 `just(1)` 换成同型的 `just(42)`，或返回另一个对象的引用。忽略 cv/ref 后同型就结束**当前阶段**；异型则在本阶段继续，完成域随新 sender 重查，启动域由环境决定。
+
+带环境的完成签名和 `connect` 都按最终结果的类型和引用类别分派。`connect` 在中间临时量销毁前连接；公开变换只在左值输入且全程通过引用传递时才返回左值引用。`noexcept` 计入所有命中的步骤，以及公开返回值所需的复制或移动。
+
+自定义域只需定义要接管的重载，不必继承 `default_domain`。若继承或用 `using` 引入它的通用重载，库不能仅凭结果同型断定可以跳过调用，右值可能在每个阶段多移动一次。定制若要公开返回不可复制对象的借用引用，请从存活的左值开始变换。
+
 不变量（测试中由 `checked_receiver` 检查）：
 
 1. **惰性**：`start()` 之前什么都不做。
@@ -99,6 +105,16 @@ struct my_sender {
 4. **地址稳定**：op state 从 `start` 到完成之间地址不变。
 5. **完成后不再访问 `this`**：接收方可能在完成回调里销毁整个 op。
 6. **签名诚实**：只调用声明过的完成；`set_error_t(std::exception_ptr)` 只在用户函数可能抛异常时出现。
+
+`sync_wait` 和 `sync_wait_with_variant` 在 `set_error` 中共用 `detail::as_exception_ptr`：`exception_ptr` 原样传递，`error_code` 转成 `system_error`，其他错误用 `make_exception_ptr` 包装。`make_exception_ptr` 本身是 `noexcept`，但调用前构造 `system_error`（包括调用错误类别的 `message`）或复制、移动实参都可能抛出。只在转换时捕获异常，失败时返回 `std::current_exception()`。接收者保存结果后再调用一次 `loop.finish()`，由等待线程重抛。关闭异常时不编译这个转换，收到错误仍调用 `std::terminate()`。
+
+### 停止转发与析构
+
+`when_all` / `when_any`、`stop_when` 和需要转换 token 的 `any_sender_of` 在完成接收者之前注销转发回调。析构时，`basic_operation` 的 `inner_ops` 先于基类中的 state、`stop_when` 的 `child` 先于 `source`、擦除操作的 `inner` 先于 `stop` 销毁。因此子回调注销期间 source 仍在，但接收者可以让另一线程立即析构 op，不必等 `request_stop()` 返回。
+
+- **回调的寿命**：锁外执行。通知线程注销正在执行的回调（包括嵌套调用的外层回调）时标记该次调用的栈变量，返回后不再碰回调；异线程注销则先解锁，再 acquire 等待 `callback_completed` 的 release。发布完成后不能靠这个回调继续访问 source。
+- **source 的寿命**：停止后不再入链。锁内摘下末项时，解锁就是通知方对 source 的最后一次访问。还有后继时，`handoff` 指向通知方栈上的一次性原子标志。撤掉最后一个后继的线程在锁内先清指针，再与回调返回后的通知方争用标志。撤销方先置位，通知方 acquire 读到结果即可返回，不再访问 source；通知方先置位，才可重新加锁并清指针，栈标志在此之前一直有效。
+- **交接期间的等待**：若撤销方已摘空链表却输掉交接，它带着 `kRelockingFlag` 解锁。其他注销者保留该位，只有通知方看到空链并最终解锁时才清位（release/acquire），此后才允许销毁 source。此时用户回调已经返回，不会持锁等待、等自己或等另一个用户回调。
 
 ## 数据与存储
 
@@ -116,7 +132,9 @@ struct then_op {
             op->complete(static_cast<Vs &&>(vs)...);
         }
         // 返回类型必须显式写出：推导它需要 then_op 完整，而此时 then_op 尚未定义完。
-        auto get_env() const noexcept -> env_of_t<Rcvr> { return lexec::get_env(op->rcvr); }
+        auto get_env() const noexcept -> detail::fwd_env_t<env_of_t<Rcvr>> {
+            return detail::get_fwd_env(op->rcvr);
+        }
     };
 
     explicit then_op(Child &&child_, Fn &&fn_, Rcvr &&rcvr_)
@@ -134,18 +152,43 @@ struct then_op {
 };
 ```
 
+转发环境时，完成签名、完成域推导和运行时构造都以原始 `get_env` 表达式为准。返回左值时只借用 `const` 引用，提供者须保证环境在查询期间存活；返回纯右值时由包装器直接持有。`let_*` 在绑定到命名形参前就完成转发，避免把临时环境误判为左值。组合环境直接在 `detail::tuple` 的槽内构造；空元素也只有在可平凡复制和移动时才用空基类优化，避免在 `noexcept` 路径中复制或移动环境。
+
+普通适配器只传递可转发的查询，重复转发不复制底层环境。`when_all` / `when_any` 的停止令牌、`let_*` 和 `continues_on` 提供的调度信息优先；`write_env` 先查写入的环境，再查接收者的**全部**查询。
+
 不用就不付费：
 
 - 接收端的 stop token 是 `never_stop_token` 时，编译期跳过所有 stop callback 注册。
 - 用户函数为 `noexcept` 时，不生成 try/catch，不加异常签名，下游不实例化错误路径。
 - 调度器队列是侵入式的：`schedule` 的 op state 本身就是队列节点（一个 `next` 指针加一个函数指针），入队不分配。
 
-必须分配的地方只有以下几处，分配器都取自 `get_allocator(env)`：
+以下操作需要分配存储：
 
-- `spawn` / `spawn_future`：op 的生命周期脱离调用者的栈；
-- `any_sender_of`：类型擦除。不超过 4 个指针且移动不抛异常的 sender 内联保存，构造时不分配；`connect` 时被擦除 sender 的操作类型只有它自己知道，因此分配一次。
+- `spawn` / `spawn_future`：op 的生命周期脱离调用者的栈，依次选用传入环境的分配器、sender 属性的分配器、`std::allocator`。
+- `any_sender`（含 `any_sender_of` 和 `any_scheduler` 的调度 sender）：每层擦除在 `connect` 时为真实子操作分配一次。直接查询接收者环境的 `get_allocator`，无需列入擦除查询，也不会因此向子操作公开。没有该查询时用全局 `operator new`，不查 sender 属性。
+
+擦除虚表给出子操作的大小、对齐和原位构造、启动、析构入口。分配器须能重绑到 `std::byte`；计入对齐余量后长度溢出或超过 `max_size` 时抛 `std::bad_array_new_length`，禁异常时终止。分配时借用左值环境、原位持有值环境。先析构子操作，再用同一分配器和原始指针、长度释放；构造失败只回收已分配的块。外部资源须存活到释放，并允许在销毁操作的线程上释放。
 
 线程池上的 `bulk` 不在此列：作业描述符就在 op state 里，见阶段 4。
+
+### 擦除查询的借用期限
+
+`any_sender<AnyReceiver, SenderQueries>` 构造时检查具体 sender 的属性查询 `SenderQueries`，`connect` 时才检查 `AnyReceiver` 列出的查询能否由具体接收者回答。不满足要求的重载不参与匹配，可分别用 `std::is_constructible_v` 和 `lexec::is_sender_to_v` 检查。
+
+探测擦除候选时先匹配完成签名，签名匹配后才检查实际连接。框架在确定 sender 的值类别后检查子连接，避免因缺少子操作所需的查询而阻断其他候选（例如 `std::variant` 的另一个选项），也不为未选中的 `const &` 重载重复展开整条管道。
+
+两侧都看原对象的 `get_env()` 返回类型，不看擦除后按值返回的代理。以 `const` 左值调用 `Q{}(env)`；显式转发接收者的 `get_allocator` 时，复用连接时保留的环境，以免嵌套操作从临时资源分配。其他查询仍每次重新取得环境。查询及其结果到声明类型的隐式转换（包括复制）都必须不抛异常。小型且构造不抛异常的调度器可以按值转换成 `any_scheduler`。按值返回的视图、指针或 `reference_wrapper` 不拥有目标，仍须由提供者保证目标存活。
+
+声明 `T const &` 或 `T &` 时，`get_env()` 必须返回稳定左值，`Q{}(env)` 也必须返回能直接绑定的左值。允许增加 `const` 或绑定到可访问的基类子对象；不接受值转引用、`short const &` 转 `int const &`、用户定义转换或右值引用。即使临时视图实际指向长期存活的对象，也保守拒绝。类型检查不能证明用户返回的引用有效；提供者仍须保证环境和所借对象活到最后一次使用，不能假定移动或消费 sender 后借用仍有效。
+
+例如 `get_env()` 按值返回 `prop{Q{}, value}` 时，临时环境在 vtable 查询函数返回时就已销毁，`prop::query` 返回的成员引用不能传出。`write_env` 生成的组合环境也是值。迁移有两种方式：
+
+- 只需要值时，改用 `queries<T(Q) noexcept>`；若直接擦除 `read_env(Q{})`，相应地把完成签名改为 `set_value_t(T)`。
+- 需要保留对象身份时，把环境存为接收者或 sender 的成员，改为 `Env const &get_env() const noexcept { return env; }`，并让 `Q` 直接返回稳定对象的左值引用。
+
+`any_scheduler<AnySender, SchedulerQueries>` 只为 `SchedulerQueries` 列出的 `R(Q) noexcept` 增加静态虚表入口，不增加每个对象的存储或分配。构造时分别检查 `AnySender` 能否容纳 `schedule(sch)`、`Q{}(sch)` 是否满足上述规则。查询时直接用所持调度器的 `const` 左值调用 `Q`，不经过 `get_env()`。不能假定借用其成员的引用在调度器移动、赋值或销毁后仍有效。
+
+例如显式列出 `forward_progress_guarantee(get_forward_progress_guarantee_t) noexcept` 时，`run_loop` 调度器保留 `parallel`，`inline_scheduler` 则由查询对象回退到 `weakly_parallel`。此查询须声明返回该枚举值，避免在 `noexcept` 的公开查询中再从代理类型转换。未列出时（包括默认空列表），查询对象在擦除层就回退到 `weakly_parallel`。`schedule()` 的 sender 属性仍由 `AnySender` 的属性列表和完成调度器提供，不会附带 `SchedulerQueries`。
 
 ## 放弃的方案
 
@@ -168,11 +211,11 @@ struct then_op {
 - `sync_wait` / `sync_wait_with_variant` 位于 `lexec::`，标准中在 `std::this_thread::`。
 - `sync_wait_with_variant` 把值直接构造进结果的 variant，每个值只移动一次；标准写成先 `into_variant` 再 `sync_wait`，再把 variant 移出来，要多移动两次整个 variant。返回类型、停止与错误的处理与标准相同。
 - `then` / `upon_error` / `upon_stopped` 直接调用函数对象，暂不支持成员指针；标准使用 `std::invoke`。
-- 没有 domain 变换时，`connect` 直接连接原 sender；标准的 `default_domain` 会先把右值 sender 移动成一个新值（LWG4368），这里为零拷贝省掉这次移动。公开的 `transform_sender` 仍按标准返回新值。
+- 没有域或标签定制时，`connect` 直接连接原 sender；标准的 `default_domain` 会先把右值 sender 移动成一个新值（LWG4368），这里为零拷贝省掉这次移动。公开的 `transform_sender` 仍对右值返回新值，对左值返回原引用。
 - `let_*` 和 `when_all` 对任何完成标签都报告同一个完成 domain（`let_*` 为各个第二 sender 与透传通道的公共 domain，`when_all` 为各子 sender 的公共 domain），没有信息时报告 `default_domain`；标准按完成标签分别计算。
 - `default_domain::apply_sender`，以及 `sync_wait` / `sync_wait_with_variant` 按 domain 分派，尚未实现。
 - 计数作用域的 `join()`：接收者环境没有 `get_start_scheduler` 时，在结束最后一个关联的线程上直接完成；标准此时不能连接。
-- `spawn_future`：消费者收到停止请求时立即以 set_stopped 完成，共享状态在派生的操作完成后才销毁（草案的文字在此处销毁得过早）。
+- `spawn_future`：交付遵循 C++26 工作草案 `[exec.spawn.future]` §9–14。只有消费和转发 `request_stop()` 返回后的停止尝试都先于任务完成，消费者才提前收到 `set_stopped`；否则交付任务的实际结果（值、错误或任务自身的停止）。提前结束消费时，这里仍保留共享状态和作用域关联，直到任务实际完成。
 - `inplace_stop_source::request_stop` 允许正在执行的回调销毁这个 source（连同还没执行的回调），之后不再访问它；co2 的 `stop_source` 也有这一保证，标准没有写。`when_all`、`when_any`、`stop-when`、`any_sender_of` 都按标准的写法把接收者的停止请求转发给操作自己的 source，子操作若在这次请求里同步完成，接收者可以立即销毁整个操作，source 也随之销毁。stdexec 在 `when_all` / `when_any` 里改为转发期间多占一个计数；照此实现时 TSan 发现，这次加一若落在计数归零之后，操作会完成两次，所以这里在 source 一侧解决，转发方只调用 `request_stop`。
 - `parallel_scheduler` 的后端接口以 `lexec::span<std::byte>` 代替 `std::span<std::byte>`：后端是编译进运行时的虚函数，其签名不能随语言模式改变。`receiver_proxy::try_query` 只在接收者的 stop token 本身是 `inplace_stop_token` 时返回它，其余情况返回 `nullopt`（标准允许由实现决定）。关闭异常时，完成签名里没有 `exception_ptr`，后端若报告错误则调用 `std::terminate`。
 - 线程池上的 `bulk` 系列把前驱的值移动存入 op state，向下游发送的是这些衰变后的值（标准允许「值或其衰变副本」）；它的 `bulk_unchunked` 每次领取一批下标，仍逐个下标调用函数，但不保证每个下标各在一个执行代理上（标准对此只是推荐做法）。
@@ -181,11 +224,17 @@ struct then_op {
 
 `lexec/coro/co2.hpp` 把 lexec 与 [co2](https://github.com/lvyues1994/coro) 接起来，不在 `execution.hpp` 里，需要 co2 的头文件，且只在开启异常时可用（co2 依赖异常）。命名空间是 `lexec::coro`。
 
-- **在 co2 协程里等待 sender**：lexec 的 sender 可以直接 `CO2_AWAIT(sndr)`（`lexec::detail` 里的 `operator_co_await` 经 ADL 被 co2 找到），其他命名空间的 sender 用 `coro::as_awaitable(sndr)`。结果与标准的 sender-awaitable 相同：一个值、`void`，或多个值的 `std::tuple`；错误以异常抛出（`exception_ptr` 原样，`error_code` 变成 `system_error`，其余包装成异常）。
-  - co2 把 awaiter 移进帧里的 awaiter 槽，所以 awaiter 在 `await_suspend` 之前只存 sender，到了最终地址才在同一块存储里 connect，op state 由此不必可移动；`schedule(pool)` 这类操作因此放得进 co2 的 64 字节内联槽，不分配。代价是 sender 在 connect 之前多移动一次。
+- **在 co2 协程里等待 sender**：lexec 的 sender 可以直接 `CO2_AWAIT(sndr)` 或 `CO2_AWAIT_SET(value, sndr)`。`any_sender_of<set_value_t(int)>` 和 `coro::task_sender<T>` 只能移动，具名对象要用 `std::move`。擦除类型仍需单独包含 `lexec/any_sender_of.hpp`，与桥的包含顺序无关。至多支持一种成功签名，结果是一个值、`void` 或多个值的 `std::tuple`；错误以异常抛出（`exception_ptr` 原样，`error_code` 变成 `system_error`，其余包装成异常）。
+  - C++17 下，经过 promise 的 `await_transform` 后，co2 的 `toAwaiter` 先找成员 `operator_co_await`，再经 ADL 找非成员，最后用对象本身作 awaiter。ADL 不逐层搜索父命名空间，但会考虑模板实参。因此 `lexec`（擦除）、`lexec::detail`（算法等）、`lexec::coro`（`task_sender`）和 `lexec::coro::detail`（`schedule_sender`）通过 `using` 共享同一个函数，关联多个命名空间时也只有一个桥接候选。
+  - 桥只按最外层类型匹配库内 sender，再转发给 `coro::as_awaitable`。新 sender 类型需在桥的 `enable_co2_adl_v` 中登记。第三方 sender 即使以 lexec 类型为模板实参，也保留自己的等待定制；显式 `coro::as_awaitable(sndr)` 则按 sender 协议等待。
+  - 直接等待与显式适配使用同一个 awaiter，不增加包装或分配。co2 把 awaiter 移进帧里的槽，所以 awaiter 在 `await_suspend` 之前只存 sender，到了最终地址才在同一块存储里 connect，op state 由此不必可移动。代价是 sender 在 connect 之前多移动一次。`static_thread_pool` 的调度操作在 64 位 Linux 上放得进默认的 64 字节内联槽；超过槽容量的 awaiter 和擦除 sender 的 connect 仍各有自己的分配。
   - 在 `start` 里、在同一线程上同步完成的 sender 不挂起协程，同步 sender 的循环不会加深栈；其他完成都在完成处恢复协程，即使 `start` 还没返回（co2 在调用 `await_suspend` 之前就把协程视为挂起），因此 `schedule` 之后协程一定在调度器的线程上继续。
+  - `set_error` 与 `sync_wait` 共用 `lexec::detail::as_exception_ptr`，在错误引用仍有效时完成转换。若构造 `system_error` 或复制、移动错误失败，awaiter 保存转换异常，仍只完成一次，由 `await_resume` 重抛。异常离开协程体时，co2 先销毁 awaiter 和 op state，再由 `Task` 保存异常，供 `co2::syncWait` 重抛或 `coro::as_sender` 转交。
   - 被等待的 sender 看到的环境只有协程的 stop token：co2 的 `stop_token` 包成 lexec 的可停止 token `coro::stop_token`，其回调就是 co2 的侵入式 `stop_callback`，不分配。
-- **co2 的 `Task` 当作 sender**：`coro::as_sender(task)`。op state 里有一个手写的 co2 帧，作为 Task 最终转移的目标，所以除 Task 自己的帧外不分配。接收者的 token 是 `coro::stop_token` 时直接传给 Task；不可停止时传空 token；否则建一个 co2 `stop_source` 并注册 lexec 回调转发停止请求（`stop_source` 分配一次）。
+- **co2 的 `Task` 当作 sender**：`coro::as_sender(task)`。Task 最终转移到 op state 内嵌的手写 co2 帧，不另分配续体。
+  - `connect` 不建停止源。`start` 时，接收者的 `coro::stop_token` 直接传给 Task。对其他 token，静态不可停止或 `stop_possible()` 为假时传空 token；否则构造 co2 `stop_source`（分配一次）并注册转发回调，已请求的停止也会在 Task 启动前传入。
+  - `start` 只捕获准备停止桥时的异常。若分配或注册失败，按构造的逆序清理（先回调，后停止源），只销毁已构造的对象并清除存活标记，再发送一次 `set_error(std::exception_ptr)`，立即返回。Task 仍停在初始挂起点，随操作析构回收。
+  - 准备成功后才在捕获范围外调用 `TaskAccess::start`，它可能同步转移到手写帧。正常完成路径先注销回调，再通知接收者。任何完成通知都可能立即销毁操作，发送后不再访问它。
 - **co2 的 `Scheduler` 当作 lexec 调度器**：`coro::scheduler{pool}`，排队的是嵌在操作里的帧，不分配。
 - **stopped**：co2 没有 stopped 通道，所以等待到 stopped 时向协程抛出 `coro::stopped_error`；以它结束的 Task 被当作 sender 时，又映射回 `set_stopped`。
 - **与 co2 的耦合**：启动 Task 用 co2 根适配器共用的 `co2::detail::TaskAccess`，手写帧依赖 `co2::detail::FrameHeader` 的布局。开发构建通过 FetchContent 固定到 co2 的一个提交；`FETCHCONTENT_SOURCE_DIR_CO2` 可以指向本地副本。
@@ -203,7 +252,7 @@ lexec/
   cmake/         仅用于自身开发构建的选项
   include/lexec/
     execution.hpp  execution_policy.hpp  stop_token.hpp  any_sender_of.hpp（类型擦除，需单独包含）
-    detail/      config.hpp meta.hpp tuple.hpp spin_wait.hpp manual_variant.hpp
+    detail/      config.hpp meta.hpp tuple.hpp spin_wait.hpp manual_variant.hpp exception_ptr.hpp
     core/        completion_tags.hpp completion_signatures.hpp env.hpp queries.hpp domain.hpp
                  transform_sender.hpp receiver.hpp operation_state.hpp sender.hpp
                  sender_traits.hpp scheduler.hpp
@@ -285,14 +334,15 @@ lexec/
 
 - 内容：
   - `simple_counting_scope` / `counting_scope`、`spawn` / `spawn_future` / `associate`，按 C++26 最终草案（`scope_association` / `scope_token`）实现：
-    - 作用域把状态与计数放在一个原子字里，关联与解除关联都是一次原子更新；最后一次解除关联在同一次更新里把正在 join 的作用域变为 joined，其间不会插入新的关联；登记 join 与完成 join 另外持有一把互斥锁；
+    - 作用域把状态与计数放在一个原子字里。正在 join 时，最后一次解除关联先取登记 join 的锁，再用 CAS 核对状态和计数、同时提交归零与 joined，并在锁内摘下所有等待者。解锁后只遍历局部链表，不再访问作用域：另一个 join 此时就可以完成并销毁它。其他解除关联仍不取锁；
     - `join()` 异步完成时经接收者的 `get_start_scheduler` 调度；为此新增该查询，`sync_wait` 的环境与 SCHED-ENV 都回答它；
     - `counting_scope` 的 token 以 `stop-when` 包装 sender，实现为操作里的一个 `inplace_stop_source`，作用域的 token 与接收者的 token 都向它请求停止；
-    - `associate` 的关联随操作存活，操作销毁后才解除；
-    - `spawn` / `spawn_future` 用环境、sender 环境或 `std::allocator` 中的分配器分配状态，释放内存之后才解除关联；`spawn_future` 的完成、消费、停止、放弃各是一个标志位，每一方都只在自己的 `fetch_or` 之后决定由谁投递结果、由谁销毁状态；消费者的停止请求另占一个「取消中」位：派生的操作可能就在这次请求里完成，这期间完成方和消费方都只置位，请求返回后由取消方决定结果和状态的去向；
+    - `associate` 的关联在 `connect` 时转交给操作，操作销毁后才解除。移动 `associate` 的返回值时，若内部 sender 的移动构造抛出异常，原对象仍负责先析构内部 sender、再解除关联，不保证载荷的值不变；
+    - `spawn` / `spawn_future` 用环境、sender 环境或 `std::allocator` 中的分配器分配状态，释放内存之后才解除关联。`spawn_future` 用同一组原子标志决定投递和回收。通常由消费与完成的后到者投递结果并回收。若已有一方负责投递，停止回调直接返回；否则「取消中」位保住状态，转发停止期间的完成和消费只发布结果和接收者。转发返回时，若消费者已登记，取消方接手：有结果（包括本次请求同步产生的值或错误）就投递后回收，否则只投递停止，留给任务完成方回收。若尚未登记，消费时先查结果再查停止。未消费就放弃时只请求停止，由放弃与完成的后到者回收；
   - `any_sender_of`（`lexec/any_sender_of.hpp`，不在 `execution.hpp` 里），形状与 stdexec 的新接口相同：`any_receiver<Sigs, queries<R(Q) noexcept...>>` 描述擦除后的接收者，`any_sender<AnyReceiver, SenderQueries>` 是擦除后的 sender，`any_scheduler<AnySender, SchedulerQueries>` 是擦除后的调度器，`any_sender_of<Sigs...>` 是只有完成签名的简写：
+    - `any_sender` 不可复制，移动不抛异常。转换构造先排除自身类型，再判断源类型是否为 sender，最后依次检查它在擦除环境中的实际完成签名是否都已声明、属性是否满足[擦除查询的借用期限](#擦除查询的借用期限)。这样首次 `connect` 时，domain 查询移动构造的 `noexcept` 就不会递归触发同一查询；
     - 擦除后的接收者是一个指针加一张静态 vtable，环境只回答列出的查询和 `get_stop_token`（`inplace_stop_token`）；接收者的 token 是 `inplace_stop_token` 时直接传递，不可停止时给空 token，否则由操作里的 stop source 转发；
-    - 不超过 4 个指针、nothrow 可移动的 sender 内联存放，否则放在堆上；connect 总要分配一次，因为操作的类型只有被擦除的 sender 知道；
+    - 构造时，不超过 4 个指针、对齐不超过 `std::max_align_t` 且移动不抛异常的 sender 内联存放，否则用 `new`；此时还没有接收者环境；
     - `any_scheduler` 同样内联存放调度器，`schedule()` 的 sender 在属性里报告这个 `any_scheduler` 为完成调度器；两个 `any_scheduler` 相等，当且仅当所持调度器类型相同且相等；
   - `when_any`，语义与 stdexec 相同：第一个完成的子 sender 胜出，不论哪个通道；它的结果衰变后存入 op state，其余子 sender 被请求停止，全部结束后才把结果交给接收者，接收者此时已请求停止则改为 set_stopped。完成签名是各子 sender 签名衰变后的并集加上 set_stopped，存储结果可能抛异常时再加 `set_error_t(std::exception_ptr)`；环境与 stop source 的转发和 `when_all` 共用；
   - `sync_wait_with_variant`：阶段 1 漏掉了，这时补上，与 `sync_wait` 共用等待和存储结果的实现；
@@ -300,6 +350,7 @@ lexec/
     - 每一轮以左值重新 connect 子 sender，上一轮的 op state 在它自己的完成里被替换；`repeat_until` 的子 sender 以一个可转换为 `bool` 的值完成，`true` 结束循环，`std::false_type` 永不结束；`repeat` 只因错误或停止结束；`repeat_n` 为 0 时不启动子 sender 直接完成；
     - 每一轮都经过 trampoline 开始：同一线程上嵌套超过 16 层或栈增长超过 4096 字节时，这一轮排进最外层那次运行的队列，等栈退回去再执行，所以同步完成的循环不会撑爆栈；开始之前检查接收者的 stop token，已请求停止则以 set_stopped 结束；
     - trampoline 的队列是侵入式的，循环状态本身就是队列节点，不分配；`thread_local` 只有一个指向最外层运行的指针；
+    - `sync_wait` 和 `sync_wait_with_variant` 在 `connect` 前暂时清空这个线程局部指针，让启动和驱动 `run_loop` 期间的循环独立运行，不必等外层回调返回。退出时（包括异常退出）由 RAII 恢复原帧，不执行或重排外层队列；
     - 与 stdexec 的不同：结束时不先销毁子 op、也不复制错误，错误按引用原样转发，子 op 随循环 op 一起销毁，所以复制错误不会带来 `exception_ptr`；每一轮不另外 connect 一个 trampoline 的 schedule sender（stdexec 用 `sequence(schedule(trampoline), child)`），循环状态直接挂到 trampoline 上；stdexec 的 trampoline 在最外层那次运行里没有记录栈的起点，第一层嵌套总会被排队，这里从最外层开始计量；
     - 循环不报告完成调度器；完成 domain 是可能发出该完成的各处的公共 domain：值完成来自子 sender 的值完成（`repeat_n` 另有计数为 0 时的启动处），错误来自子 sender 的错误和值完成（重新 connect 的异常在后者里发出），停止来自子 sender 的停止、值完成和启动处。
 

@@ -36,30 +36,61 @@ static_assert(lexec_test::same_signature_set_v<
               lexec::completion_signatures_of_t<decltype(lexec::associate(lexec::just(1), std::declval<lexec::simple_counting_scope::token>())),
                                                 lexec::env<>>>);
 
-// Counts allocations through it, and hands them to std::allocator.
+struct move_probe {
+    move_probe(int &live_, bool const &fail_) noexcept : live(live_), fail(fail_) { ++live; }
+
+    move_probe(move_probe &&other) : live(other.live), fail(other.fail) {
+#if LEXEC_HAS_EXCEPTIONS
+        if (fail) {
+            throw std::runtime_error{"move"};
+        }
+#endif
+        ++live;
+    }
+
+    ~move_probe() { --live; }
+
+    int &live;
+    bool const &fail;
+};
+
+} // namespace
+
+// The allocator is part of the environment of let_stopped's receiver archetype,
+// so give it external linkage.
+namespace counting_scope_test {
+
 template <class T>
 struct counting_allocator {
     using value_type = T;
 
     counting_allocator() = default;
-    explicit counting_allocator(int *count_) noexcept : count(count_) {}
+    explicit counting_allocator(int *count_, int *released_ = nullptr) noexcept : count(count_), released(released_) {}
     template <class U>
-    counting_allocator(counting_allocator<U> const &other) noexcept : count(other.count) {}
+    counting_allocator(counting_allocator<U> const &other) noexcept : count(other.count), released(other.released) {}
 
     T *allocate(std::size_t const n) {
         ++*count;
         return std::allocator<T>{}.allocate(n);
     }
 
-    void deallocate(T *const p, std::size_t const n) noexcept { std::allocator<T>{}.deallocate(p, n); }
+    void deallocate(T *const p, std::size_t const n) noexcept {
+        std::allocator<T>{}.deallocate(p, n);
+        if (released != nullptr) {
+            ++*released;
+        }
+    }
 
     friend bool operator==(counting_allocator const &a, counting_allocator const &b) noexcept { return a.count == b.count; }
     friend bool operator!=(counting_allocator const &a, counting_allocator const &b) noexcept { return a.count != b.count; }
 
     int *count = nullptr;
+    int *released = nullptr;
 };
 
-} // namespace
+} // namespace counting_scope_test
+
+using counting_scope_test::counting_allocator;
 
 TEST_CASE("an unused counting scope can be destroyed without joining") {
     auto scope = lexec::simple_counting_scope{};
@@ -96,6 +127,47 @@ TEST_CASE("a closed scope accepts no associations and still joins") {
     CHECK_FALSE(static_cast<bool>(kept.try_associate()));
     kept = {};
     CHECK(lexec::sync_wait(scope.join()).has_value());
+}
+
+TEST_CASE("a second join can release the scope before the last disassociation returns") {
+    auto const check = [](auto scope) {
+        auto held = scope->get_token().try_associate();
+        auto log = lexec_test::completion_log{};
+        auto first = lexec::connect(scope->join(), lexec_test::checked_receiver<set_value_t()>{&log});
+        lexec::start(first);
+
+        auto worker = std::thread{[assoc = std::move(held)]() mutable { assoc = {}; }};
+        auto const result = lexec::sync_wait(scope->join());
+        scope.reset();
+        // Keep the first operation (not the scope) alive until its callback finishes.
+        worker.join();
+        CHECK(result.has_value());
+        CHECK(log.value_count == 1);
+    };
+    for (auto i = 0; i < 100; ++i) {
+        check(std::make_unique<lexec::simple_counting_scope>());
+        check(std::make_unique<lexec::counting_scope>());
+    }
+}
+
+TEST_CASE("join notifications may join again and release a closed scope") {
+    auto scope = std::make_unique<lexec::simple_counting_scope>();
+    auto held = scope->get_token().try_associate();
+    auto log = lexec_test::completion_log{};
+    using receiver = lexec_test::checked_receiver<set_value_t()>;
+    auto first = lexec::connect(scope->join(), receiver{&log});
+    auto second = lexec::connect(scope->join() | lexec::then([&]() noexcept {
+                                     auto nested = lexec::connect(scope->join(), receiver{&log});
+                                     lexec::start(nested);
+                                     scope.reset();
+                                 }),
+                                 receiver{&log});
+    lexec::start(first);
+    lexec::start(second);
+    scope->close();
+    held = {};
+    CHECK_FALSE(scope);
+    CHECK(log.value_count == 3);
 }
 
 TEST_CASE("join completes on the waiting thread's start scheduler") {
@@ -147,6 +219,43 @@ TEST_CASE("copying an associate sender makes a new association") {
     }
     // A used scope must be joined, which waits for every sender holding an association.
     CHECK(lexec::sync_wait(scope.join()).has_value());
+}
+
+TEST_CASE("moving an associate sender keeps its association until the payload is destroyed") {
+    auto scope = lexec::simple_counting_scope{};
+    auto const token = scope.get_token();
+    auto log = lexec_test::completion_log{};
+    auto join = lexec::connect(scope.join(), lexec_test::checked_receiver<set_value_t()>{&log});
+
+    // The payload releases a second association. Keep its storage here so even a
+    // skipped destructor fails the checks without leaving the scope unjoinable.
+    auto nested = token.try_associate();
+    auto joined_at_release = -1;
+    auto const release = [&](auto *const held) noexcept {
+        *held = {};
+        joined_at_release = log.value_count;
+    };
+    using nested_owner = std::unique_ptr<decltype(nested), decltype(release)>;
+    auto live = 0;
+    auto fail = false;
+    {
+        auto first = lexec::associate(lexec::just(move_probe{live, fail}, nested_owner{&nested, release}), token);
+        scope.close();
+        lexec::start(join);
+        auto original = std::move(first);
+        CHECK(live == 1);
+        fail = true;
+        auto empty = std::move(first);
+#if LEXEC_HAS_EXCEPTIONS
+        CHECK_THROWS_AS(decltype(original){std::move(original)}, std::runtime_error);
+#endif
+        CHECK(live == 1);
+        CHECK(static_cast<bool>(nested));
+        CHECK(log.value_count == 0);
+    }
+    CHECK(live == 0);
+    CHECK(joined_at_release == 0);
+    CHECK(log.value_count == 1);
 }
 
 TEST_CASE("spawned work runs to completion before join completes") {
@@ -270,6 +379,89 @@ TEST_CASE("a consumer may go as soon as its stop request stops the work") {
     CHECK(log.stopped_count == 1);
     CHECK(log.total() == 1);
     CHECK(lexec::sync_wait(scope.join()).has_value());
+}
+
+TEST_CASE("spawn_future cancellation delivers ready results and results produced by the stop request") {
+    struct received {
+        int value = 0;
+        int error = 0;
+    };
+    auto const run = [](auto work, bool const pre_cancelled) {
+        auto scope = lexec::counting_scope{};
+        auto source = lexec::inplace_stop_source{};
+        auto allocated = 0;
+        auto released = 0;
+        auto const alloc = counting_allocator<std::byte>{&allocated, &released};
+        auto future = lexec::spawn_future(std::move(work), scope.get_token(), lexec::prop{lexec::get_allocator, alloc});
+        if (pre_cancelled) {
+            source.request_stop();
+        }
+        auto result = received{};
+        auto log = lexec_test::completion_log{};
+        auto observed = std::move(future) | lexec::then([&result](int v) noexcept { result.value = v; }) |
+                        lexec::upon_error([&result](int e) noexcept { result.error = e; });
+        lexec_test::start_destroyed_on_completion(
+            lexec::write_env(std::move(observed), lexec::prop{lexec::get_stop_token, source.get_token()}), log);
+        if (not pre_cancelled) {
+            CHECK(log.total() == 0);
+            source.request_stop();
+        }
+        CHECK(log.total() == 1);
+        CHECK(allocated == 1);
+        CHECK(released == 1);
+        CHECK(lexec::sync_wait(scope.join()).has_value());
+        return result;
+    };
+
+    CHECK(run(lexec::just(42), true).value == 42);
+    CHECK(run(lexec::just_error(9), true).error == 9);
+    for (auto const pre_cancelled : {true, false}) {
+        CAPTURE(pre_cancelled);
+        auto value = lexec_test::until_stopped_sender{} | lexec::upon_stopped([]() noexcept { return 42; });
+        auto error = lexec_test::until_stopped_sender{} | lexec::let_stopped([]() noexcept { return lexec::just_error(9); });
+        CHECK(run(std::move(value), pre_cancelled).value == 42);
+        CHECK(run(std::move(error), pre_cancelled).error == 9);
+    }
+}
+
+TEST_CASE("spawn_future cancellation and late or concurrent completion release the scope once") {
+    auto const run = [](bool const concurrent) {
+        auto scope = lexec::simple_counting_scope{};
+        auto loop = lexec::run_loop{};
+        auto source = lexec::inplace_stop_source{};
+        auto allocated = 0;
+        auto released = 0;
+        auto const alloc = counting_allocator<std::byte>{&allocated, &released};
+        auto future = lexec::spawn_future(lexec::unstoppable(lexec::schedule(loop.get_scheduler())), scope.get_token(),
+                                          lexec::prop{lexec::get_allocator, alloc});
+        auto joined = lexec_test::completion_log{};
+        auto join = lexec::connect(scope.join(), lexec_test::checked_receiver<set_value_t()>{&joined});
+        lexec::start(join);
+        auto log = lexec_test::completion_log{};
+        lexec_test::start_destroyed_on_completion(
+            lexec::write_env(std::move(future), lexec::prop{lexec::get_stop_token, source.get_token()}), log);
+        loop.finish();
+        if (concurrent) {
+            auto worker = std::thread{[&loop] { loop.run(); }};
+            source.request_stop();
+            worker.join();
+        } else {
+            source.request_stop();
+            CHECK(log.stopped_count == 1);
+            CHECK(released == 0);
+            CHECK(joined.total() == 0);
+            loop.run();
+        }
+        CHECK(log.total() == 1);
+        CHECK(log.error_count == 0);
+        CHECK(allocated == 1);
+        CHECK(released == 1);
+        CHECK(joined.value_count == 1);
+    };
+    run(false);
+    for (auto i = 0; i < 100; ++i) {
+        run(true);
+    }
 }
 
 // Many threads spawn and associate at once; TSan checks the scope's state machine.

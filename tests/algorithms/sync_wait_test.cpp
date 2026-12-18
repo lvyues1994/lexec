@@ -1,3 +1,4 @@
+#include "../support/test_receivers.hpp"
 #include "../support/test_senders.hpp"
 
 #include <lexec/execution.hpp>
@@ -9,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <variant>
@@ -85,6 +87,11 @@ struct throws_on_copy {
     throws_on_copy() = default;
     throws_on_copy(throws_on_copy const &) { throw std::runtime_error{"copy"}; }
 };
+
+struct throwing_category final : std::error_category {
+    char const *name() const noexcept override { return "throwing"; }
+    std::string message(int) const override { throw std::logic_error{"message"}; }
+};
 #endif
 
 using int_or_string_result = std::optional<std::variant<std::tuple<int>, std::tuple<std::string>>>;
@@ -105,6 +112,64 @@ TEST_CASE("sync_wait provides a run_loop scheduler to the sender") {
     CHECK(std::get<0>(*result));
 }
 
+TEST_CASE("nested sync_wait and sync_wait_with_variant finish synchronous repeats on the caller") {
+    auto const check = [](auto const wait) {
+        auto log = lexec_test::completion_log{};
+        auto probe = lexec::connect(lexec::repeat_n(lexec::just(), 64),
+                                    lexec_test::checked_receiver<lexec::set_value_t()>{&log});
+        auto const caller = std::this_thread::get_id();
+        auto runs_on_caller = 0;
+        auto completed = false;
+        auto const count = [&runs_on_caller, caller]() noexcept {
+            if (std::this_thread::get_id() == caller) {
+                ++runs_on_caller;
+            }
+        };
+        auto const outer = lexec::just() | lexec::then([&] {
+            // Start the probe without waiting for it. If it queued on the outer
+            // repeat, it will finish after this callback and a blocking repeat here would hang.
+            wait(lexec::just() | lexec::then([&probe]() noexcept { lexec::start(probe); }));
+            if (log.value_count == 1) {
+                completed = wait(lexec::repeat_n(lexec::just() | lexec::then(count), 64)).has_value();
+            }
+        });
+        CHECK(lexec::sync_wait(lexec::repeat_n(outer, 1)).has_value());
+        CHECK(log.value_count == 1);
+        CHECK(completed);
+        CHECK(runs_on_caller == 64);
+    };
+    check(lexec::sync_wait);
+    check(lexec::sync_wait_with_variant);
+}
+
+TEST_CASE("nested sync_wait restores the outer trampoline and its FIFO queue") {
+    auto const scheduler = lexec::trampoline_scheduler{1};
+    auto order = std::string{};
+    auto log = lexec_test::completion_log{};
+    auto const record = [&](char const event) {
+        return lexec::connect(lexec::schedule(scheduler) | lexec::then([&order, event]() noexcept { order += event; }),
+                              lexec_test::checked_receiver<lexec::set_value_t()>{&log});
+    };
+    auto first = record('a');
+    auto inner = record('i');
+    auto second = record('b');
+    auto last = record('c');
+    auto const outer = lexec::schedule(scheduler) | lexec::then([&] {
+        lexec::start(first);
+        lexec::sync_wait(lexec::read_env(lexec::get_scheduler) | lexec::let_value([&inner](auto loop) noexcept {
+                             return lexec::schedule(loop) | lexec::then([&inner]() noexcept { lexec::start(inner); });
+                         }));
+        lexec::start(second);
+#if LEXEC_HAS_EXCEPTIONS
+        CHECK_THROWS_AS(lexec::sync_wait_with_variant(failing_sender{42}), int);
+#endif
+        lexec::start(last);
+        order += '|';
+    });
+    CHECK(lexec::sync_wait(outer).has_value());
+    CHECK(order == "i|abc");
+}
+
 #if LEXEC_HAS_EXCEPTIONS
 TEST_CASE("sync_wait rethrows errors") {
     CHECK_THROWS_AS(lexec::sync_wait(failing_sender{std::make_exception_ptr(std::runtime_error{"boom"})}),
@@ -113,6 +178,20 @@ TEST_CASE("sync_wait rethrows errors") {
     CHECK_THROWS_AS(lexec::sync_wait(failing_sender{42}), int);
     CHECK_THROWS_AS(lexec::sync_wait(lexec::just(1) | lexec::then([](int) -> int { throw std::logic_error{"then"}; })),
                     std::logic_error);
+}
+
+TEST_CASE("sync_wait rethrows message failures") {
+    auto const category = throwing_category{};
+    auto const error = std::error_code{1, category};
+    CHECK_THROWS_AS(lexec::sync_wait(failing_sender{error}), std::logic_error);
+    CHECK_THROWS_AS(lexec::sync_wait_with_variant(failing_sender{error}), std::logic_error);
+}
+
+TEST_CASE("sync_wait rethrows error copy failures") {
+    using sender = failing_sender<throws_on_copy const &>;
+    auto const error = throws_on_copy{};
+    CHECK_THROWS_AS(lexec::sync_wait(sender{error}), std::runtime_error);
+    CHECK_THROWS_AS(lexec::sync_wait_with_variant(sender{error}), std::runtime_error);
 }
 
 // The result holds a copy of a value sent by reference; the copy's exception is rethrown.

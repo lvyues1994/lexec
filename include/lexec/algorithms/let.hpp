@@ -43,20 +43,21 @@ struct sched_env {
 
 // let-env: where the second sender starts, which is where the predecessor completed
 // with SetTag, as far as the predecessor's attributes tell.
-template <class SetTag, class Attrs, class... Env>
-constexpr auto make_let_env([[maybe_unused]] Attrs const &attrs, [[maybe_unused]] Env const &...rcvr_env) noexcept {
-    if constexpr (is_detected_v<completion_scheduler_result_t, SetTag, Attrs, fwd_env_t<Env>...>) {
-        using scheduler = completion_scheduler_result_t<SetTag, Attrs, fwd_env_t<Env>...>;
-        return sched_env<scheduler>{get_completion_scheduler<SetTag>(attrs, make_fwd_env(rcvr_env)...)};
-    } else if constexpr (is_detected_v<completion_domain_type_t, SetTag, Attrs, fwd_env_t<Env>...>) {
-        return prop{get_domain, get_completion_domain<SetTag>(attrs, make_fwd_env(rcvr_env)...)};
+// Forward before binding the environment to a named const reference here.
+template <class SetTag, class Attrs, class... FwdEnv>
+constexpr auto make_let_env([[maybe_unused]] Attrs const &attrs, [[maybe_unused]] FwdEnv const &...rcvr_env) noexcept {
+    if constexpr (is_detected_v<completion_scheduler_result_t, SetTag, Attrs, FwdEnv...>) {
+        using scheduler = completion_scheduler_result_t<SetTag, Attrs, FwdEnv...>;
+        return sched_env<scheduler>{get_completion_scheduler<SetTag>(attrs, rcvr_env...)};
+    } else if constexpr (is_detected_v<completion_domain_type_t, SetTag, Attrs, FwdEnv...>) {
+        return prop{get_domain, completion_domain_type_t<SetTag, Attrs, FwdEnv...>{}};
     } else {
         return env<>{};
     }
 }
 
 template <class SetTag, class Attrs, class... Env>
-using let_env_t = decltype(make_let_env<SetTag>(std::declval<Attrs const &>(), std::declval<Env const &>()...));
+using let_env_t = decltype(make_let_env<SetTag>(std::declval<Attrs const &>(), std::declval<fwd_env_t<Env> const &>()...));
 
 // The second sender's environment: let-env, then the receiver's forwarding queries.
 template <class LetEnv, class... Env>
@@ -183,7 +184,7 @@ struct let_completion_domain<SetTag, Tag, Fn, Child, Env, std::void_t<completion
 template <class SetTag, class Fn, class Child>
 struct let_attrs {
     template <class Tag, class Env, std::enable_if_t<is_completion_tag_v<Tag>, int> = 0>
-    constexpr auto query(get_completion_domain_t<Tag>, Env const &) const noexcept ->
+    constexpr auto query(get_completion_domain_t<Tag>, Env &&) const noexcept ->
         typename let_completion_domain<SetTag, Tag, Fn, Child, Env>::type {
         return {};
     }
@@ -207,7 +208,9 @@ struct let_receiver {
 
     void set_stopped() && noexcept { lexec::set_stopped(static_cast<Rcvr &&>(*rcvr)); }
 
-    env_type get_env() const noexcept { return env_type{env_ref<LetEnv>{let_env}, make_fwd_env(lexec::get_env(*rcvr))}; }
+    env_type get_env() const noexcept {
+        return detail::join_fwd_env([this] { return env_ref<LetEnv>{let_env}; }, *rcvr);
+    }
 
     Rcvr *rcvr;
     LetEnv const *let_env;
@@ -235,7 +238,7 @@ struct let_child_receiver {
 
     void set_stopped() && noexcept { state->complete(set_stopped_t{}); }
 
-    fwd_env_t<env_of_t<Rcvr>> get_env() const noexcept { return make_fwd_env(lexec::get_env(*state->rcvr)); }
+    fwd_env_t<env_of_t<Rcvr>> get_env() const noexcept { return detail::get_fwd_env(*state->rcvr); }
 
     let_state<SetTag, Sndr, Rcvr> *state;
 };
@@ -282,7 +285,7 @@ struct let_state {
         std::is_nothrow_constructible_v<fn_type, member_like_t<Sndr, fn_type>> and
         noexcept(lexec::connect(std::declval<child_type>(), std::declval<child_receiver>())))
         : fn(static_cast<Sndr &&>(sndr).data),
-          let_env(make_let_env<SetTag>(lexec::get_env(detail::get<0>(sndr.children)), lexec::get_env(rcvr_))),
+          let_env(make_let_env<SetTag>(lexec::get_env(detail::get<0>(sndr.children)), detail::get_fwd_env(rcvr_))),
           rcvr(&rcvr_) {
         ops.template emplace_with<child_op>(
             [&] { return lexec::connect(detail::get<0>(static_cast<Sndr &&>(sndr).children), child_receiver{this}); });

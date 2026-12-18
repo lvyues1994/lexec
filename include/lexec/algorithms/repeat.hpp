@@ -148,7 +148,7 @@ struct loop_domain_sources<Tag, set_stopped_t, ChildAttrs, Env> {
 template <class Tag, class ChildAttrs>
 struct loop_attrs {
     template <class CTag, class Env, std::enable_if_t<is_completion_tag_v<CTag>, int> = 0>
-    constexpr auto query(get_completion_domain_t<CTag>, Env const &) const noexcept
+    constexpr auto query(get_completion_domain_t<CTag>, Env &&) const noexcept
         -> known_domain_t<rename_t<typename loop_domain_sources<Tag, CTag, ChildAttrs, Env>::type, common_domain_t>> {
         return {};
     }
@@ -175,7 +175,7 @@ struct loop_receiver {
 
     void set_stopped() && noexcept { lexec::set_stopped(static_cast<Rcvr &&>(*state->rcvr)); }
 
-    fwd_env_t<env_of_t<Rcvr>> get_env() const noexcept { return make_fwd_env(lexec::get_env(*state->rcvr)); }
+    fwd_env_t<env_of_t<Rcvr>> get_env() const noexcept { return detail::get_fwd_env(*state->rcvr); }
 
     loop_state<Tag, Sndr, Rcvr> *state;
 };

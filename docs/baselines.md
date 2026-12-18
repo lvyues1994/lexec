@@ -46,6 +46,13 @@
 
 测量命令：`cmake --preset gcc-bench`、`cmake --build --preset gcc-bench`，然后 `python3 bench/pool/compare.py build/gcc-bench 5`。两个库各用 8 个 worker 的 `static_thread_pool`，交替各运行 5 次，每项取中位数；stdexec 为提交 `ead186b`，以 C++20 编译。
 
+**当前吞吐口径**：两库均测 1、4、8 个提交线程。每个线程原位构造完 20 万个操作后报告就绪，主线程确认全员就绪才开始计时并统一放行。脚本按 `submitters` 分别统计以下两项的中位数：
+
+- `setup_ms`：从进入 `submit_throughput` 到全员就绪的毫秒数，含存储分配、线程创建和操作构造。
+- `tasks_per_second`：总任务数除以从放行前计时到主线程观察到剩余任务数 `remaining` 归零的秒数，不含准备、线程回收和操作销毁。
+
+**历史数据**：下表及阶段 4 末尾复测的吞吐量均按旧口径测得。旧基准在创建提交线程后立即计时，可能计入尚未完成的线程启动和操作构造，不能与当前口径直接比较。
+
 | 指标 | lexec | stdexec |
 |---|---|---|
 | 调度往返延迟 p50 / p99 / p99.9（`sync_wait(schedule \| then)`） | 1.85 / 4.2 / 6.6 µs | 3.44 / 6.0 / 13.1 µs |

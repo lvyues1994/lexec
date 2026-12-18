@@ -5,6 +5,7 @@
 #include <exception>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace {
 
@@ -66,6 +67,66 @@ struct starting_domain {
     }
 };
 
+using int_sender = decltype(lexec::just(1));
+
+struct recording_receiver {
+    using receiver_concept = lexec::receiver_t;
+    struct failure {};
+
+    struct domain {
+        static auto transform_sender(set_value_t, int_sender &&, recording_receiver const &env) {
+            env.calls += 'v';
+            return lexec::just(42);
+        }
+
+        static int_sender &&transform_sender(lexec::start_t, int_sender &&sndr, recording_receiver const &env) {
+            env.calls += 's';
+#if LEXEC_HAS_EXCEPTIONS
+            if (env.fail) {
+                throw failure{};
+            }
+#endif
+            return std::move(sndr);
+        }
+    };
+
+    domain query(lexec::get_domain_t) const noexcept { return {}; }
+    recording_receiver const &get_env() const noexcept { return *this; }
+    void set_value(int const v) && noexcept { value = v; }
+
+    std::string &calls;
+    int &value;
+    bool fail = false;
+};
+
+struct tagged_sender {
+    using sender_concept = lexec::sender_t;
+    struct tag_type {
+        template <class Env>
+        static tagged_sender &transform_sender(set_value_t, tagged_sender const &sndr, Env const &) noexcept {
+            return *sndr.replacement;
+        }
+
+        template <class Env>
+        static tagged_sender &transform_sender(lexec::start_t, tagged_sender &sndr, Env const &) noexcept {
+            sndr.value *= 2;
+            return sndr;
+        }
+    };
+
+    template <class Self, class... Env>
+    static auto get_completion_signatures()
+        -> completion_signatures<set_value_t(std::conditional_t<std::is_same_v<Self, tagged_sender &>, int, long>)>;
+
+    template <class Rcvr>
+    auto connect(Rcvr rcvr) & noexcept { return lexec::just(value).connect(std::move(rcvr)); }
+    template <class Rcvr>
+    auto connect(Rcvr rcvr) const & noexcept { return lexec::just(static_cast<long>(value)).connect(std::move(rcvr)); }
+
+    int value;
+    tagged_sender *replacement = nullptr;
+};
+
 using rewriting_env = lexec::prop<lexec::get_domain_t, rewriting_domain>;
 using add_one_sender = decltype(lexec::just(41) | lexec::then(add_one{}));
 
@@ -106,3 +167,47 @@ TEST_CASE("connect applies the starting domain's start transformations") {
         lexec::sync_wait(lexec::write_env(lexec::just(start_marker{}), lexec::prop{lexec::get_domain, starting_domain{}}));
     CHECK(std::get<0>(*result) == 42);
 }
+
+TEST_CASE("same-type domain steps run once in order and keep the new value") {
+    auto calls = std::string{};
+    auto value = 0;
+    auto const rcvr = recording_receiver{calls, value};
+    // The start step returns a reference into the value step's temporary.
+    static_assert(std::is_same_v<decltype(lexec::transform_sender(lexec::just(1), rcvr)), int_sender>);
+    auto transformed = lexec::transform_sender(lexec::just(1), rcvr);
+    CHECK(calls == "vs");
+    CHECK(std::get<0>(*lexec::sync_wait(std::move(transformed))) == 42);
+
+    calls.clear();
+    auto op = lexec::connect(lexec::just(1), rcvr);
+    CHECK(calls == "vs");
+    lexec::start(op);
+    CHECK(value == 42);
+}
+
+TEST_CASE("same-type tag steps pass the selected lvalue to start and connect") {
+    auto other = tagged_sender{21};
+    auto const original = tagged_sender{1, &other};
+    static_assert(noexcept(lexec::transform_sender(original, lexec::env<>{})));
+    auto &transformed = lexec::transform_sender(original, lexec::env<>{});
+    CHECK(&transformed == &other);
+    CHECK(other.value == 42);
+
+    other.value = 21;
+    using sigs = completion_signatures_of_t<decltype(original) &, lexec::env<>>;
+    CHECK((std::is_same_v<sigs, completion_signatures<set_value_t(int)>>));
+    CHECK(std::get<0>(*lexec::sync_wait(original)) == 42);
+    CHECK(other.value == 42);
+}
+
+#if LEXEC_HAS_EXCEPTIONS
+TEST_CASE("same-type throwing steps propagate through transform_sender and connect") {
+    auto calls = std::string{};
+    auto value = 0;
+    auto const rcvr = recording_receiver{calls, value, true};
+    CHECK_FALSE(noexcept(lexec::transform_sender(lexec::just(1), rcvr)));
+    CHECK_FALSE(noexcept(lexec::connect(lexec::just(1), rcvr)));
+    CHECK_THROWS_AS(lexec::transform_sender(lexec::just(1), rcvr), recording_receiver::failure);
+    CHECK_THROWS_AS(lexec::connect(lexec::just(1), rcvr), recording_receiver::failure);
+}
+#endif

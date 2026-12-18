@@ -275,7 +275,7 @@ struct when_all_state<Sndr, Rcvr, std::index_sequence<Is...>> {
 template <class... Children>
 struct when_all_attrs {
     template <class Tag, class Env>
-    constexpr auto query(get_completion_domain_t<Tag>, Env const &) const noexcept
+    constexpr auto query(get_completion_domain_t<Tag>, Env &&) const noexcept
         -> known_domain_t<common_domain_t<typename completion_domain_or_unknown<
             env_of_t<Children const &>, void, when_all_child_env_t<Env>>::type...>> {
         return {};
@@ -294,9 +294,8 @@ struct when_all_impls : default_impls {
 
     template <class Index, class State, class Rcvr>
     static constexpr auto get_env(Index, State const &state, Rcvr const &rcvr) noexcept
-        -> env<when_all_stop_env, fwd_env_t<env_of_t<Rcvr const &>>> {
-        return env<when_all_stop_env, fwd_env_t<env_of_t<Rcvr const &>>>{when_all_stop_env{&state.stop_source},
-                                                                          make_fwd_env(lexec::get_env(rcvr))};
+        -> when_all_child_env_t<env_of_t<Rcvr>> {
+        return detail::join_fwd_env([&state] { return when_all_stop_env{&state.stop_source}; }, rcvr);
     }
 
     template <class Sndr, class Rcvr>

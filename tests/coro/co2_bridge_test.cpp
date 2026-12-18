@@ -1,5 +1,7 @@
 #include "../support/test_receivers.hpp"
+#include "../support/test_senders.hpp"
 
+#include <lexec/any_sender_of.hpp>
 #include <lexec/coro/co2.hpp>
 #include <lexec/execution.hpp>
 
@@ -8,8 +10,10 @@
 #include <doctest/doctest.h>
 
 #include <exception>
+#include <memory>
 #include <ostream>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <tuple>
@@ -32,6 +36,9 @@ struct current_thread {
 };
 
 using awaiter_for_just = lexec::coro::detail::sender_awaiter<decltype(lexec::just(1))>;
+// Looking up an awaiter type must not instantiate its value storage yet.
+using alternatives = decltype(lexec::when_any(lexec::just(1), lexec::just(2.0)));
+static_assert(std::is_same_v<co2::detail::AwaiterOf<alternatives>, lexec::coro::detail::sender_awaiter<alternatives>>);
 static_assert(std::is_same_v<awaiter_for_just::value_type, int>);
 static_assert(std::is_same_v<lexec::coro::detail::sender_awaiter<decltype(lexec::just())>::value_type, void>);
 static_assert(std::is_same_v<lexec::coro::detail::sender_awaiter<decltype(lexec::just(1, 2.5))>::value_type,
@@ -46,6 +53,26 @@ auto await_value() CO2_BEG(co2::Task<int>, (), int value{};) {
     CO2_RETURN(value);
 }
 CO2_END
+
+template <class Sndr>
+auto await_int(Sndr sndr) CO2_BEG(co2::Task<int>, (sndr), int value{};) {
+    CO2_AWAIT_SET(value, std::move(sndr));
+    CO2_RETURN(value);
+}
+CO2_END
+
+namespace third_party {
+
+template <class... Tags>
+struct sender : lexec_test::value_or_stopped_sender {};
+
+// A forwarding-reference fallback would beat this overload for an rvalue.
+template <class... Tags>
+auto operator_co_await(sender<Tags...> const &) {
+    return await_value();
+}
+
+} // namespace third_party
 
 auto await_nothing() CO2_BEG(co2::Task<int>, ()) {
     CO2_AWAIT(lexec::just());
@@ -77,6 +104,48 @@ auto await_int_error() CO2_BEG(co2::Task<int>, ()) {
 }
 CO2_END
 
+struct throwing_category final : std::error_category {
+    char const *name() const noexcept override { return "throwing"; }
+    std::string message(int) const override { throw std::logic_error{"message"}; }
+};
+
+struct ref_error_sender {
+    struct error {
+        error() = default;
+        error(error const &) { throw std::runtime_error{"copy"}; }
+    };
+
+    using sender_concept = lexec::sender_t;
+    using completion_signatures = lexec::completion_signatures<set_error_t(error const &)>;
+
+    template <class Rcvr>
+    struct operation {
+        using operation_state_concept = lexec::operation_state_t;
+
+        ~operation() { ++destroyed; }
+        void start() & noexcept {
+            auto const e = error{};
+            lexec::set_error(std::move(rcvr), e);
+        }
+
+        Rcvr rcvr;
+        int &destroyed;
+    };
+
+    template <class Rcvr>
+    operation<Rcvr> connect(Rcvr rcvr) const noexcept {
+        return {std::move(rcvr), destroyed};
+    }
+
+    int &destroyed;
+};
+
+template <class Sndr>
+auto await_error(Sndr sndr) CO2_BEG(co2::Task<>, (sndr)) {
+    CO2_AWAIT(lexec::coro::as_awaitable(std::move(sndr)));
+}
+CO2_END
+
 auto await_stopped() CO2_BEG(co2::Task<>, ()) {
     CO2_AWAIT(lexec::just_stopped());
 }
@@ -102,6 +171,28 @@ CO2_END
 auto read_stop_token() CO2_BEG(co2::Task<bool>, (), lexec::coro::stop_token token;) {
     CO2_AWAIT_SET(token, lexec::read_env(lexec::get_stop_token));
     CO2_RETURN(token.stop_requested());
+}
+CO2_END
+
+struct registration_failure {};
+
+struct throwing_token : lexec::inplace_stop_token {
+    template <class Fn>
+    struct callback_type {
+        explicit callback_type(throwing_token const &token, Fn fn) : registration(token, fn) {
+            // Keep a token, not a source, so stop_possible() observes the bridge's lifetime.
+            *token.observed = fn.source->get_token();
+            throw registration_failure{};
+        }
+
+        lexec::inplace_stop_callback<Fn> registration;
+    };
+
+    co2::stop_token *observed;
+};
+
+auto count_starts(std::shared_ptr<int> starts) CO2_BEG(co2::Task<>, (starts)) {
+    ++*starts;
 }
 CO2_END
 
@@ -143,10 +234,58 @@ TEST_CASE("a co2 coroutine awaits a lexec sender's value") {
     CHECK(co2::syncWait(await_values()) == std::tuple<int, double>{1, 2.5});
 }
 
+TEST_CASE("co2 ADL finds erased, task and schedule senders") {
+    auto erased = lexec::any_sender_of<set_value_t(int)>{lexec::just(17)};
+    CHECK(co2::syncWait(await_int(std::move(erased))) == 17);
+    CHECK(co2::syncWait(await_int(lexec::coro::as_sender(await_value()))) == 42);
+
+    auto pool = co2::ThreadPool{1};
+    auto const sch = lexec::coro::scheduler{pool};
+    CHECK(co2::syncWait(hop_to(sch)) != std::this_thread::get_id());
+    auto mixed = lexec::when_all(lexec::schedule(sch), lexec::coro::as_sender(await_nothing()));
+    CHECK(co2::syncWait(await_int(std::move(mixed))) == 7);
+}
+
+TEST_CASE("co2 ADL preserves a third-party awaiter unless explicitly adapted") {
+    // The template arguments associate all four lexec namespaces with this sender.
+    using scheduler = lexec::coro::scheduler;
+    using sender = third_party::sender<decltype(lexec::just(1)), scheduler, lexec::schedule_result_t<scheduler>>;
+    auto const sndr = sender{{false, 23}};
+    CHECK(co2::syncWait(await_int(sndr)) == 42);
+    CHECK(co2::syncWait(await_int(lexec::coro::as_awaitable(sndr))) == 23);
+}
+
 TEST_CASE("an awaited sender's error is thrown into the coroutine") {
     CHECK_THROWS_AS(co2::syncWait(await_exception()), std::runtime_error);
     CHECK_THROWS_AS(co2::syncWait(await_error_code()), std::system_error);
     CHECK_THROWS_AS(co2::syncWait(await_int_error()), int);
+}
+
+TEST_CASE("co2 delivers error conversion failures once") {
+    auto const category = throwing_category{};
+    auto const code = lexec::just_error(std::error_code{1, category});
+    auto destroyed = 0;
+    auto const ref = ref_error_sender{destroyed};
+    CHECK_THROWS_WITH_AS(co2::syncWait(await_error(code)), "message", std::logic_error);
+    CHECK_THROWS_WITH_AS(co2::syncWait(await_error(ref)), "copy", std::runtime_error);
+    CHECK(destroyed == 1);
+
+    // Complete after await_suspend returns and count the Task's final transfers.
+    auto const check_deferred = [](auto sndr) {
+        auto executor = co2::ManualExecutor{};
+        auto task = await_error(lexec::starts_on(lexec::coro::scheduler{executor}, std::move(sndr)));
+        using receiver = lexec_test::checked_receiver<set_value_t(), set_error_t(std::exception_ptr), set_stopped_t()>;
+        auto log = lexec_test::completion_log{};
+        auto op = lexec::connect(lexec::coro::as_sender(std::move(task)), receiver{&log});
+        lexec::start(op);
+        CHECK(log.total() == 0);
+        CHECK(executor.run() == 1);
+        CHECK(log.error_count == 1);
+        CHECK(log.total() == 1);
+    };
+    check_deferred(code);
+    check_deferred(ref);
+    CHECK(destroyed == 2);
 }
 
 TEST_CASE("an awaited sender's stopped completion is thrown as stopped_error") {
@@ -205,6 +344,51 @@ TEST_CASE("a stop requested before a co2 Task starts as a sender reaches it at o
     auto const rounds = lexec::sync_wait(lexec::write_env(lexec::coro::as_sender(spin_until_stopped(pool)),
                                                           lexec::prop{lexec::get_stop_token, source.get_token()}));
     CHECK(std::get<0>(*rounds) == 0);
+}
+
+TEST_CASE("a co2 Task rolls back a failed stop callback registration before set_error") {
+    auto source = lexec::inplace_stop_source{};
+    auto observed = co2::stop_token{};
+    auto const starts = std::make_shared<int>(0);
+    auto sender = lexec::write_env(lexec::coro::as_sender(count_starts(starts)),
+                                   lexec::prop{lexec::get_stop_token, throwing_token{source.get_token(), &observed}});
+    CHECK(starts.use_count() == 2);
+
+    SUBCASE("the error handler sees the original failure and no live stop source") {
+        auto error = std::exception_ptr{};
+        auto released = false;
+        lexec::sync_wait(std::move(sender) | lexec::upon_error([&](std::exception_ptr e) noexcept {
+                             released = not observed.stop_possible();
+                             error = std::move(e);
+                         }));
+        CHECK(released);
+        REQUIRE(error);
+        CHECK_THROWS_AS(std::rethrow_exception(error), registration_failure);
+    }
+    SUBCASE("the receiver destroys the operation inside set_error") {
+        auto log = lexec_test::completion_log{};
+        lexec_test::start_destroyed_on_completion(std::move(sender), log);
+        CHECK(log.error_count == 1);
+        CHECK(log.total() == 1);
+    }
+    CHECK(*starts == 0);
+    CHECK(starts.use_count() == 1); // The unstarted frame was reclaimed.
+    CHECK(observed != co2::stop_token{});
+    source.request_stop();
+    CHECK_FALSE(observed.stop_requested());
+}
+
+TEST_CASE("a forwarded stop can destroy the co2 Task operation inside the callback") {
+    auto source = lexec::inplace_stop_source{};
+    auto log = lexec_test::completion_log{};
+    auto task = await_error(lexec_test::until_stopped_sender{});
+    lexec_test::start_destroyed_on_completion(
+        lexec::write_env(lexec::coro::as_sender(std::move(task)), lexec::prop{lexec::get_stop_token, source.get_token()}),
+        log);
+    CHECK(log.total() == 0);
+    source.request_stop();
+    CHECK(log.stopped_count == 1);
+    CHECK(log.total() == 1);
 }
 
 // Completions race with await_suspend on other threads; TSan checks the handshake.

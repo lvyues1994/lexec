@@ -37,10 +37,10 @@ inline constexpr bool has_try_query_v =
     is_detected_v<query_with_args_t, Q, Tag, Args...> or is_detected_v<query_without_args_t, Q, Tag>;
 
 template <class Tag, class Q, class... Args>
-constexpr decltype(auto) try_query(Q const &q, [[maybe_unused]] Args const &...args) noexcept {
-    if constexpr (is_detected_v<query_with_args_t, Q, Tag, Args const &...>) {
-        static_assert(noexcept(q.query(Tag{}, args...)), "environment queries must be noexcept");
-        return q.query(Tag{}, args...);
+constexpr decltype(auto) try_query(Q const &q, [[maybe_unused]] Args &&...args) noexcept {
+    if constexpr (is_detected_v<query_with_args_t, Q, Tag, Args...>) {
+        static_assert(noexcept(q.query(Tag{}, static_cast<Args &&>(args)...)), "environment queries must be noexcept");
+        return q.query(Tag{}, static_cast<Args &&>(args)...);
     } else {
         static_assert(noexcept(q.query(Tag{})), "environment queries must be noexcept");
         return q.query(Tag{});
@@ -48,7 +48,7 @@ constexpr decltype(auto) try_query(Q const &q, [[maybe_unused]] Args const &...a
 }
 
 template <class Tag, class Q, class... Args>
-using try_query_result_t = remove_cvref_t<decltype(try_query<Tag>(std::declval<Q const &>(), std::declval<Args const &>()...))>;
+using try_query_result_t = remove_cvref_t<decltype(try_query<Tag>(std::declval<Q const &>(), std::declval<Args>()...))>;
 
 // A forwarding query that must be answered by the environment; there is no default.
 template <class Derived>
@@ -144,7 +144,7 @@ constexpr auto recurse_completion_scheduler(Sch const &sch, [[maybe_unused]] Env
     using query = get_completion_scheduler_t<set_value_t>;
     if constexpr (not has_try_query_v<Sch, query, Envs const &...>) {
         return sch;
-    } else if constexpr (std::is_same_v<try_query_result_t<query, Sch, Envs...>, Sch>) {
+    } else if constexpr (std::is_same_v<try_query_result_t<query, Sch, Envs const &...>, Sch>) {
         return try_query<query>(sch, envs...);
     } else {
         return recurse_completion_scheduler(try_query<query>(sch, envs...), envs...);

@@ -45,7 +45,7 @@ struct default_impls {
     template <class Data, class... Child>
     static constexpr auto get_attrs(Data const &, [[maybe_unused]] Child const &...child) noexcept {
         if constexpr (sizeof...(Child) == 1) {
-            return make_fwd_env(lexec::get_env(child)...);
+            return detail::get_fwd_env(child...);
         } else {
             return env<>{};
         }
@@ -53,7 +53,7 @@ struct default_impls {
 
     template <class Index, class State, class Rcvr>
     static constexpr auto get_env(Index, State &, Rcvr const &rcvr) noexcept -> fwd_env_t<env_of_t<Rcvr const &>> {
-        return make_fwd_env(lexec::get_env(rcvr));
+        return detail::get_fwd_env(rcvr);
     }
 
     template <class Sndr, class Rcvr>
@@ -164,6 +164,16 @@ template <class Sndr>
 inline constexpr std::size_t connected_child_count_v =
     impls_for<tag_of_t<Sndr>>::connects_children ? remove_cvref_t<Sndr>::child_count : 0;
 
+// Check the children during substitution, before instantiating the operation
+// and its noexcept specification. A child can require extra receiver queries.
+template <class Sndr, class Rcvr, std::size_t... Is>
+auto check_children(std::index_sequence<Is...>)
+    -> std::void_t<connect_result_t<child_of_t<Sndr, Is>, basic_receiver<Sndr, Rcvr, Is>>...>;
+
+template <class Sndr, class Rcvr>
+using connected_children_t =
+    decltype(detail::check_children<Sndr, Rcvr>(std::make_index_sequence<connected_child_count_v<Sndr>>{}));
+
 template <class Sndr, class Rcvr, class Indices = std::make_index_sequence<connected_child_count_v<Sndr>>>
 struct basic_operation;
 
@@ -246,5 +256,9 @@ struct basic_sender {
     LEXEC_NO_UNIQUE_ADDRESS Data data;
     LEXEC_NO_UNIQUE_ADDRESS children_type children;
 };
+
+template <class Sndr, class Rcvr, class Tag, class Data, class... Children>
+inline constexpr bool can_connect_children_v<Sndr, Rcvr, basic_sender<Tag, Data, Children...>> =
+    is_detected_v<connected_children_t, member_like_t<Sndr, remove_cvref_t<Sndr>>, remove_cvref_t<Rcvr>>;
 
 } // namespace lexec::detail

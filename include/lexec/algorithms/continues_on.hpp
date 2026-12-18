@@ -95,7 +95,7 @@ struct continues_on_receiver {
 
     void set_stopped() && noexcept { lexec::set_stopped(static_cast<Rcvr &&>(*state->rcvr)); }
 
-    fwd_env_t<env_of_t<Rcvr>> get_env() const noexcept { return make_fwd_env(lexec::get_env(*state->rcvr)); }
+    fwd_env_t<env_of_t<Rcvr>> get_env() const noexcept { return detail::get_fwd_env(*state->rcvr); }
 
     continues_on_state<Sndr, Rcvr> *state;
 };
@@ -137,8 +137,7 @@ struct continues_on_impls : default_impls {
     template <class Sch, class Child>
     static constexpr auto get_attrs(Sch const &sch, Child const &child) noexcept
         -> env<sched_attrs<Sch>, fwd_env_t<env_of_t<Child const &>>> {
-        return env<sched_attrs<Sch>, fwd_env_t<env_of_t<Child const &>>>{sched_attrs<Sch>{sch},
-                                                                         make_fwd_env(lexec::get_env(child))};
+        return detail::join_fwd_env([&sch] { return sched_attrs<Sch>{sch}; }, child);
     }
 
     template <class Sndr, class Rcvr>
