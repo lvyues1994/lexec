@@ -94,15 +94,16 @@ namespace detail {
 // current scheduler about itself cannot recurse back into the environment.
 template <class Env>
 struct hide_sched_env {
+    Env const *target;
+
     template <class Query, class... Args,
               std::enable_if_t<not is_one_of_v<Query, get_scheduler_t, get_domain_t> and
-                                   has_query_v<Env const &, Query, Args...>,
+                                   can_relay_query_v<Env, Query, Args...>,
                                int> = 0>
-    constexpr decltype(auto) query(Query query_tag, Args &&...args) const noexcept {
+    constexpr decltype(auto) query(Query query_tag, Args &&...args) const
+        noexcept(noexcept(target->query(query_tag, static_cast<Args &&>(args)...))) {
         return target->query(query_tag, static_cast<Args &&>(args)...);
     }
-
-    Env const *target;
 };
 
 template <class Sch, class... Envs>
