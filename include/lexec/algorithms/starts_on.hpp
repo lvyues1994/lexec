@@ -54,9 +54,6 @@ struct on_data {
 template <>
 struct impls_for<starts_on_t> : starts_on_impls {};
 
-template <>
-struct impls_for<on_t> : lowered_impls {};
-
 } // namespace detail
 
 // Starts the sender on the scheduler's execution resource; the sender sees that
@@ -78,34 +75,81 @@ inline constexpr starts_on_t starts_on{};
 
 namespace detail {
 
-template <class Env>
-constexpr auto scheduler_to_return_to(Env const &env) noexcept {
-    static_assert(std::is_invocable_v<get_scheduler_t, Env const &>,
-                  "lexec::on: the receiver's environment has no current scheduler to return to");
-    return get_scheduler(env);
+template <class Sndr, class Env>
+constexpr bool can_lower_on() noexcept {
+    if constexpr (is_scheduler_v<data_of_t<Sndr>>) {
+        return std::is_invocable_v<get_start_scheduler_t, Env const &>;
+    } else {
+        return std::is_invocable_v<get_completion_scheduler_t<set_value_t>, env_of_t<child_of_t<Sndr, 0>>, Env const &>;
+    }
 }
 
-template <class Sndr, class Env>
+template <class Sndr, class Env, std::enable_if_t<can_lower_on<Sndr, Env>(), int> = 0>
 constexpr auto lower_on(Sndr &&sndr, Env const &env) {
     auto &&child = detail::get<0>(static_cast<Sndr &&>(sndr).children);
     using child_ref = decltype(child);
     if constexpr (is_scheduler_v<data_of_t<Sndr>>) {
-        return continues_on(starts_on(static_cast<Sndr &&>(sndr).data, static_cast<child_ref>(child)),
-                            scheduler_to_return_to(env));
+        auto orig = get_start_scheduler(env);
+        return continues_on(starts_on(static_cast<Sndr &&>(sndr).data, static_cast<child_ref>(child)), std::move(orig));
     } else {
         auto &&data = static_cast<Sndr &&>(sndr).data;
         using data_ref = decltype(data);
-        auto const orig = [&] {
-            if constexpr (std::is_invocable_v<get_completion_scheduler_t<set_value_t>, env_of_t<child_ref>, Env const &>) {
-                return get_completion_scheduler<set_value_t>(lexec::get_env(child), env);
-            } else {
-                return scheduler_to_return_to(env);
-            }
-        }();
+        auto const orig = get_completion_scheduler<set_value_t>(lexec::get_env(child), env);
         return continues_on(static_cast<data_ref>(data).closure(continues_on(static_cast<child_ref>(child), data.sch)),
                             orig);
     }
 }
+
+// Only use fixed channel information here. Computing a child's signatures
+// (e.g. let_value's) can instantiate connect without the receiver's queries.
+template <class Info>
+inline constexpr bool on_may_send_value_v = true;
+
+template <class... Tags>
+inline constexpr bool on_may_send_value_v<inline_attrs<Tags...>> = is_one_of_v<set_value_t, Tags...>;
+
+template <class... Sigs>
+inline constexpr bool on_may_send_value_v<completion_signatures<Sigs...>> =
+    count_signatures_v<set_value_t, completion_signatures<Sigs...>> != 0;
+
+// An enclosing closure asks before lowering its child. The two-argument on
+// completes back at its start, not where its own child completed.
+template <class Attrs>
+struct round_trip_attrs {
+    using value_scheduler = get_completion_scheduler_t<set_value_t>;
+
+    Attrs attrs;
+
+    template <class Env>
+    constexpr auto query(value_scheduler, Env const &env) const noexcept -> decltype(get_start_scheduler(env)) {
+        return get_start_scheduler(env);
+    }
+
+    template <class Query, class... Args, std::enable_if_t<not std::is_same_v<Query, value_scheduler>, int> = 0>
+    constexpr auto query(Query q, Args &&...args) const noexcept(noexcept(attrs.query(q, static_cast<Args &&>(args)...)))
+        -> decltype(attrs.query(q, static_cast<Args &&>(args)...)) {
+        return attrs.query(q, static_cast<Args &&>(args)...);
+    }
+};
+
+template <>
+struct impls_for<on_t> : lowered_impls {
+    template <class Data, class Child>
+    static constexpr auto get_attrs(Data const &, Child const &child) noexcept {
+        using attrs = env_of_t<Child const &>;
+        using info = detected_or_t<remove_cvref_t<attrs>, completions_typedef_t, Child>;
+        if constexpr (is_scheduler_v<Data> and on_may_send_value_v<info>) {
+            return round_trip_attrs<fwd_env_t<attrs>>{detail::get_fwd_env(child)};
+        } else {
+            return detail::get_fwd_env(child);
+        }
+    }
+};
+
+// Without a return scheduler the default transformation is unavailable.
+// The unlowered sender has no operation of its own.
+template <class Sndr, class Rcvr, class Data, class Child>
+inline constexpr bool can_connect_children_v<Sndr, Rcvr, basic_sender<on_t, Data, Child>> = false;
 
 } // namespace detail
 

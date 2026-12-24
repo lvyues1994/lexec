@@ -156,6 +156,8 @@ struct then_op {
 
 普通适配器只传递可转发的查询，重复转发不复制底层环境。`when_all` / `when_any` 的停止令牌、`let_*` 和 `continues_on` 提供的调度信息优先；`write_env` 先查写入的环境，再查接收者的**全部**查询。
 
+`on` 的默认变换按 C++26 `[exec.on]` 选择返回调度器。`on(sch, sndr)` 取接收者的 `get_start_scheduler(env)`，嵌套时也向外层报告这一成功完成位置。`on(sndr, sch, closure)` 在移动前驱前查 `get_completion_scheduler<set_value_t>(get_env(sndr), env)`。缺少对应调度器时默认变换不可用，`is_sender_in_v` 为 `false`，不再回退到 `get_scheduler`。`just` 通过 `inline_attrs` 用 `get_scheduler(env)` 回答完成调度器查询，是前驱自己的规则。
+
 不用就不付费：
 
 - 接收端的 stop token 是 `never_stop_token` 时，编译期跳过所有 stop callback 注册。
