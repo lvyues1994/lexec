@@ -16,10 +16,10 @@ struct write_env_t;
 
 namespace detail {
 
-// The written environment answers first; every query of the receiver's environment,
-// forwarding or not, remains visible behind it.
+// Only the receiver's environment is filtered. The written layer can answer
+// the child even when no receiver environment was supplied for the signatures.
 template <class Written, class... Env>
-using write_env_joined_t = env<env_ref<Written>, stored_env_t<Env>...>;
+using write_env_joined_t = env<env_ref<Written>, fwd_env_t<Env>...>;
 
 struct write_env_impls : default_impls {
     template <class Self, class... Env>
@@ -28,8 +28,7 @@ struct write_env_impls : default_impls {
     template <class Index, class Written, class Rcvr>
     static constexpr auto get_env(Index, Written const &written, Rcvr const &rcvr) noexcept
         -> write_env_joined_t<Written, env_of_t<Rcvr>> {
-        return detail::join_env_with([&written] { return env_ref<Written>{&written}; },
-                                     [&rcvr]() -> decltype(auto) { return lexec::get_env(rcvr); });
+        return detail::join_fwd_env([&written] { return env_ref<Written>{&written}; }, rcvr);
     }
 };
 

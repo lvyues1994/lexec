@@ -121,7 +121,7 @@ struct associate_sender {
         }
     }
 
-    template <class Rcvr>
+    template <class Rcvr, class = connect_result_t<wrap_sender, Rcvr>>
     auto connect(Rcvr rcvr) && -> associate_operation<assoc_type, wrap_sender, Rcvr> {
         // The association moves into the operation; the sender, connected or not, ends here.
         auto const release = [](wrap_sender *s) noexcept {
@@ -133,7 +133,8 @@ struct associate_sender {
         return {static_cast<assoc_type &&>(assoc), owned.get(), static_cast<Rcvr &&>(rcvr)};
     }
 
-    template <class Rcvr, class W = wrap_sender, std::enable_if_t<std::is_copy_constructible_v<W>, int> = 0>
+    template <class Rcvr, class W = wrap_sender, std::enable_if_t<std::is_copy_constructible_v<W>, int> = 0,
+              class = connect_result_t<W, Rcvr>>
     auto connect(Rcvr rcvr) const & -> associate_operation<assoc_type, wrap_sender, Rcvr> {
         return associate_sender(*this).connect(static_cast<Rcvr &&>(rcvr));
     }

@@ -418,6 +418,27 @@ TEST_CASE("an erased receiver's queries reach the erased sender") {
     CHECK(std::get<0>(*result) == 42);
 }
 
+TEST_CASE("a scope's stop-token write filters non-forwarding queries during connection probes") {
+    auto scope = lexec::counting_scope{};
+    auto const token = scope.get_token();
+    auto const written = lexec::prop{answer, 42};
+    using reader = lexec::any_sender<answering_receiver>;
+    using outside = decltype(lexec::write_env(token.wrap(std::declval<reader>()), written));
+    using stoppable = lexec::prop<lexec::get_stop_token_t, lexec::inplace_stop_token>;
+    static_assert(lexec::is_sender_in_v<outside, lexec::env<>>);
+    static_assert(not lexec::is_sender_to_v<outside, lexec_test::checked_receiver<set_value_t(int)>>);
+    static_assert(not lexec::is_sender_to_v<outside, observing_receiver<stoppable>>);
+    using associated = decltype(lexec::write_env(lexec::associate(std::declval<reader>(), token), written));
+    using sink = lexec_test::checked_receiver<set_value_t(int), set_stopped_t()>;
+    static_assert(not lexec::is_sender_to_v<associated, sink>);
+
+    auto inside = token.wrap(lexec::write_env(reader{lexec::read_env(answer)}, written));
+    static_assert(lexec::is_sender_to_v<decltype(inside), observing_receiver<stoppable>>);
+    auto const result = lexec::sync_wait(std::move(inside));
+    REQUIRE(result.has_value());
+    CHECK(std::get<0>(*result) == 42);
+}
+
 TEST_CASE("an unrelated erasure candidate does not prevent selecting the original sender") {
     using queries = lexec::queries<lexec::inline_scheduler(lexec::get_start_scheduler_t) noexcept>;
     using reader = lexec::any_sender<lexec::any_receiver<completion_signatures<set_value_t(int)>, queries>>;

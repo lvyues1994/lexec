@@ -46,13 +46,16 @@ struct tracked_env {
     counts &log;
 };
 
+struct unshadowed_query_t : lexec::forwarding_query_t {};
+
 struct pinned_env {
     pinned_env() = default;
     pinned_env(pinned_env &&) = delete;
 
     int query(forwarded_query_t) const noexcept { return 42; }
     int query(custom_query_t) const noexcept { return 2; }
-    int query(custom_query_t) noexcept { return -1; }
+    int query(unshadowed_query_t) const noexcept { return 2; }
+    int query(unshadowed_query_t) noexcept { return -1; }
 };
 
 template <class Source>
@@ -211,7 +214,10 @@ TEST_CASE("let uses the connected environment category to select the completion 
 
 TEST_CASE("write_env joins immovable envs") {
     auto const sndr = lexec::read_env([](auto const &env) noexcept {
-        return env.query(forwarded_query_t{}) + env.query(custom_query_t{});
+        if constexpr (lexec::detail::has_query_v<decltype(env), custom_query_t>) {
+            return env.query(custom_query_t{});
+        }
+        return env.query(forwarded_query_t{}) + env.query(unshadowed_query_t{});
     }) | lexec::write_env(lexec::prop{forwarded_query_t{}, 40});
     auto pinned = pinned_env{};
     CHECK(run(sndr, [&]() noexcept -> pinned_env & { return pinned; }) == 42);
