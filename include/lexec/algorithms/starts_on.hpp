@@ -11,6 +11,7 @@
 #include <lexec/framework/basic_sender.hpp>
 #include <lexec/framework/sender_adaptor_closure.hpp>
 
+#include <memory>
 #include <type_traits>
 #include <utility>
 
@@ -39,10 +40,48 @@ constexpr auto lower_starts_on(Sndr &&sndr) {
 template <class Sndr>
 using lowered_starts_on_t = decltype(lower_starts_on(std::declval<Sndr>()));
 
+// A following on queries the child before starts_on has been lowered.
+// Ask in the environment that let_value supplies, not the caller's: the
+// child may return to its start scheduler or continue somewhere else.
+template <class Sch, class Attrs>
+struct starts_on_attrs {
+    using value_scheduler = get_completion_scheduler_t<set_value_t>;
+
+    template <class Env>
+    using start_env = let_env_t<set_value_t, sched_attrs<Sch>, Env const &>;
+
+    template <class Env>
+    using child_env = let_second_env_t<start_env<Env>, Env const &>;
+
+    sched_attrs<Sch> start;
+    Attrs attrs;
+
+    template <class Query, class Env, std::enable_if_t<std::is_same_v<Query, value_scheduler>, int> = 0>
+    constexpr auto query(Query q, Env const &env) const noexcept
+        -> completion_scheduler_result_t<set_value_t, Attrs, child_env<Env>> {
+        auto const forwarded = detail::make_fwd_env(env);
+        auto const local = detail::make_let_env<set_value_t>(start, forwarded);
+        return q(attrs, child_env<Env>{env_ref<start_env<Env>>{std::addressof(local)}, forwarded});
+    }
+
+    template <class Query, class... Args,
+              std::enable_if_t<not std::is_same_v<Query, value_scheduler> or sizeof...(Args) == 0, int> = 0>
+    constexpr auto query(Query q, Args &&...args) const noexcept(noexcept(attrs.query(q, static_cast<Args &&>(args)...)))
+        -> decltype(attrs.query(q, static_cast<Args &&>(args)...)) {
+        return attrs.query(q, static_cast<Args &&>(args)...);
+    }
+};
+
 // Completions do not depend on the environment the lowering happens in.
 struct starts_on_impls : default_impls {
     template <class Self, class... Env>
     using completions = completion_signatures_of_t<lowered_starts_on_t<Self>, Env...>;
+
+    template <class Sch, class Child>
+    static constexpr auto get_attrs(Sch const &sch, Child const &child) noexcept
+        -> starts_on_attrs<Sch, fwd_env_t<env_of_t<Child const &>>> {
+        return {{sch}, detail::get_fwd_env(child)};
+    }
 };
 
 template <class Sch, class Closure>

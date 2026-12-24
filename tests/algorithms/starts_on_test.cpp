@@ -69,6 +69,10 @@ struct borrowed_query {
 using borrowed_trip = decltype(lexec::on(lexec::inline_scheduler{}, lexec::read_env(borrowed_query{})));
 static_assert(lexec::is_sender_in_v<with_closure<borrowed_trip>, pinned_env const &>);
 
+// starts_on's initial schedule also supplies a scheduler without an ambient one.
+using inline_launch = decltype(lexec::starts_on(lexec::inline_scheduler{}, lexec::read_env(lexec::get_scheduler)));
+static_assert(lexec::is_sender_in_v<inline_launch, lexec::env<>>);
+
 TEST_CASE("starts_on starts the sender on the scheduler, which it sees as current") {
     auto other = lexec_test::loop_thread{};
     auto const result = lexec::sync_wait(lexec::starts_on(
@@ -132,6 +136,33 @@ TEST_CASE("on can report its return scheduler before the child's allocator is av
                                          lexec::write_env(lexec::prop{lexec::get_allocator, std::allocator<int>{}}));
     REQUIRE(result.has_value());
     CHECK(std::get<0>(*result) == 42);
+}
+
+TEST_CASE("on after starts_on returns to the child's actual completion scheduler") {
+    auto source = lexec_test::loop_thread{};
+    auto work = lexec_test::loop_thread{};
+    auto scope = lexec::counting_scope{};
+    auto const check = [&](auto child, std::thread::id expected) {
+        auto const result = lexec::sync_wait(
+            lexec::starts_on(source.scheduler(), std::move(child)) |
+            lexec::then([]() noexcept { return std::this_thread::get_id(); }) |
+            lexec::on(work.scheduler(), lexec::then([](auto id) noexcept {
+                          return std::pair{id, std::this_thread::get_id()};
+                      })) |
+            lexec::then([](auto ids) noexcept { return std::tuple{ids.first, ids.second, std::this_thread::get_id()}; }));
+        REQUIRE(result.has_value());
+        auto const [before, inside, after] = std::get<0>(*result);
+        CHECK((before == expected));
+        CHECK((inside == work.id()));
+        CHECK((after == before));
+    };
+    auto trip = lexec::on(work.scheduler(), lexec::schedule(source.scheduler()));
+    check(scope.get_token().wrap(std::move(trip)), source.id());
+    auto destination = lexec_test::loop_thread{};
+    auto const there = lexec::schedule(destination.scheduler());
+    check(there, destination.id());
+    check(there | lexec::continues_on(lexec::inline_scheduler{}), destination.id());
+    check(there | lexec::continues_on(lexec::trampoline_scheduler{}), destination.id());
 }
 
 TEST_CASE("starts_on and on connect as const lvalues, as a loop connects its child each iteration") {

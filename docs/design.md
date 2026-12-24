@@ -164,6 +164,8 @@ struct then_op {
 
 `on` 的默认变换按 C++26 `[exec.on]` 选择返回调度器。`on(sch, sndr)` 取接收者的 `get_start_scheduler(env)`，嵌套时也向外层报告这一成功完成位置。`on(sndr, sch, closure)` 在移动前驱前查 `get_completion_scheduler<set_value_t>(get_env(sndr), env)`。缺少对应调度器时默认变换不可用，`is_sender_in_v` 为 `false`，不再回退到 `get_scheduler`。`just` 通过 `inline_attrs` 用 `get_scheduler(env)` 回答完成调度器查询，是前驱自己的规则。
 
+`starts_on(sch, child)` 改变的是子任务的启动位置，不保证子任务也在那里完成。后续闭包查询成功完成位置时，`starts_on` 在与降级后的 `let_value` 相同的调度环境中询问子任务。若 `continues_on` 的目标是 `inline_scheduler` 或 `trampoline_scheduler`，调度操作在前驱完成的线程上启动，不会切回外层的启动线程。
+
 不用就不付费：
 
 - 接收端的 stop token 是 `never_stop_token` 时，编译期跳过所有 stop callback 注册。
