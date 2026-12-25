@@ -23,15 +23,23 @@ namespace lexec {
 
 struct continues_on_t;
 struct schedule_from_t;
+struct inline_scheduler;
+struct trampoline_scheduler;
 
 namespace detail {
 
-// SCHED-ATTRS: attributes of a sender that completes on Sch. The completion scheduler
-// is answered with or without the receiver's environment, so that joined behind these
-// attributes, a predecessor's answer for that environment cannot take precedence.
+template <class Sch>
+inline constexpr bool same_thread_scheduler_v = is_one_of_v<Sch, inline_scheduler, trampoline_scheduler>;
+
+// An explicit destination overrides the predecessor even when queried
+// with an environment. A same-thread scheduler is only a last fallback,
+// after the predecessor's answers both with and without the environment.
 template <class Sch>
 struct sched_attrs {
-    template <class Tag, class... Env, std::enable_if_t<is_one_of_v<Tag, set_value_t, set_stopped_t>, int> = 0>
+    template <class Tag, class... Env,
+              std::enable_if_t<is_one_of_v<Tag, set_value_t, set_stopped_t> and
+                                   (not same_thread_scheduler_v<Sch> or sizeof...(Env) == 0),
+                               int> = 0>
     constexpr Sch query(get_completion_scheduler_t<Tag>, Env const &...) const noexcept {
         return sch;
     }
@@ -135,9 +143,15 @@ struct continues_on_impls : default_impls {
         typename continues_on_completions<data_of_t<Self>, child_completions_t<Self, 0, Env...>, fwd_env_t<Env>...>::type;
 
     template <class Sch, class Child>
-    static constexpr auto get_attrs(Sch const &sch, Child const &child) noexcept
-        -> env<sched_attrs<Sch>, fwd_env_t<env_of_t<Child const &>>> {
-        return detail::join_fwd_env([&sch] { return sched_attrs<Sch>{sch}; }, child);
+    static constexpr auto get_attrs(Sch const &sch, Child const &child) noexcept {
+        if constexpr (same_thread_scheduler_v<Sch>) {
+            // The schedule operation starts where the child completed, not
+            // where the enclosing continues_on operation was started.
+            return detail::join_env_with([&child] { return detail::get_fwd_env(child); },
+                                         [&sch] { return sched_attrs<Sch>{sch}; });
+        } else {
+            return detail::join_fwd_env([&sch] { return sched_attrs<Sch>{sch}; }, child);
+        }
     }
 
     template <class Sndr, class Rcvr>

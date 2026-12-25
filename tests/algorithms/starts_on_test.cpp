@@ -1,16 +1,18 @@
 #include "../support/loop_thread.hpp"
 #include "../support/test_receivers.hpp"
+#include "../support/test_senders.hpp"
 
 #include <lexec/execution.hpp>
 
 #include <doctest/doctest.h>
 
+#include <memory>
 #include <thread>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
-namespace {
+namespace starts_on_test {
 
 using lexec::completion_signatures;
 using lexec::completion_signatures_of_t;
@@ -20,10 +22,56 @@ using lexec::set_value_t;
 static_assert(std::is_same_v<completion_signatures_of_t<decltype(lexec::starts_on(lexec::inline_scheduler{}, lexec::just(1)))>,
                              completion_signatures<set_value_t(int)>>);
 
-// on returns to the scheduler it was started on, which only the receiver knows.
-static_assert(lexec::is_dependent_sender_v<decltype(lexec::on(lexec::inline_scheduler{}, lexec::just(1)))>);
+using start_only = lexec::prop<lexec::get_start_scheduler_t, lexec::inline_scheduler>;
+using current_only = lexec::prop<lexec::get_scheduler_t, lexec::inline_scheduler>;
+using round_trip = decltype(lexec::on(lexec::inline_scheduler{}, lexec::just(1)));
+static_assert(lexec::is_dependent_sender_v<round_trip>);
+static_assert(lexec::is_sender_in_v<round_trip, start_only>);
+static_assert(not lexec::is_sender_in_v<round_trip, current_only>);
+static_assert(not lexec::is_sender_in_v<round_trip, lexec::env<>>);
+static_assert(not std::is_invocable_v<lexec::connect_t, round_trip, lexec_test::checked_receiver<set_value_t(int)>>);
 
-} // namespace
+template <class Child>
+using with_closure = decltype(lexec::on(std::declval<Child>(), lexec::inline_scheduler{}, lexec::unstoppable));
+
+// just answers the completion query via get_scheduler; a sender without attributes cannot.
+static_assert(lexec::is_sender_in_v<with_closure<decltype(lexec::just(1))>, current_only>);
+static_assert(not lexec::is_sender_in_v<with_closure<decltype(lexec::just(1))>, start_only>);
+static_assert(not lexec::is_sender_in_v<with_closure<lexec_test::value_or_stopped_sender>,
+                                       lexec::env<current_only, start_only>>);
+static_assert(lexec::is_sender_in_v<with_closure<round_trip>, start_only>);
+using error_trip = decltype(lexec::on(lexec::inline_scheduler{}, lexec::just_error(1)));
+static_assert(not lexec::is_sender_in_v<with_closure<error_trip>, start_only>);
+
+struct allocator_sender {
+    using sender_concept = lexec::sender_t;
+    using completion_signatures = lexec::completion_signatures<set_value_t(int)>;
+
+    template <class Rcvr>
+    auto connect(Rcvr rcvr) const {
+        static_assert(std::is_invocable_v<lexec::get_allocator_t, lexec::env_of_t<Rcvr>>);
+        return lexec::connect(lexec::just(42), std::move(rcvr));
+    }
+};
+
+struct pinned_env {
+    pinned_env() = default;
+    pinned_env(pinned_env &&) = delete;
+
+    lexec::inline_scheduler query(lexec::get_start_scheduler_t) const noexcept { return {}; }
+};
+
+struct borrowed_query {
+    template <class Env, std::enable_if_t<std::is_copy_constructible_v<Env>, int> = 0>
+    int operator()(Env const &) const noexcept { return 42; }
+};
+
+using borrowed_trip = decltype(lexec::on(lexec::inline_scheduler{}, lexec::read_env(borrowed_query{})));
+static_assert(lexec::is_sender_in_v<with_closure<borrowed_trip>, pinned_env const &>);
+
+// starts_on's initial schedule also supplies a scheduler without an ambient one.
+using inline_launch = decltype(lexec::starts_on(lexec::inline_scheduler{}, lexec::read_env(lexec::get_scheduler)));
+static_assert(lexec::is_sender_in_v<inline_launch, lexec::env<>>);
 
 TEST_CASE("starts_on starts the sender on the scheduler, which it sees as current") {
     auto other = lexec_test::loop_thread{};
@@ -37,15 +85,84 @@ TEST_CASE("starts_on starts the sender on the scheduler, which it sees as curren
     CHECK(runs_on_other);
 }
 
-TEST_CASE("on runs the sender on the scheduler and completes where it was started") {
+TEST_CASE("on returns to the start scheduler even when the current scheduler differs") {
     auto other = lexec_test::loop_thread{};
+    auto current = lexec_test::loop_thread{};
     auto const result = lexec::sync_wait(
         lexec::on(other.scheduler(), lexec::just() | lexec::then([]() noexcept { return std::this_thread::get_id(); })) |
+        lexec::write_env(lexec::prop{lexec::get_scheduler, current.scheduler()}) |
         lexec::then([](std::thread::id worker) noexcept { return std::pair{worker, std::this_thread::get_id()}; }));
     auto const ran_on_other = std::get<0>(*result).first == other.id();
     auto const returned_here = std::get<0>(*result).second == std::this_thread::get_id();
     CHECK(ran_on_other);
     CHECK(returned_here);
+}
+
+TEST_CASE("on connects with only a start scheduler") {
+    auto log = lexec_test::completion_log{};
+    auto op = lexec::connect(lexec::on(lexec::inline_scheduler{}, lexec::just(1)) |
+                                 lexec::write_env(start_only{lexec::get_start_scheduler, lexec::inline_scheduler{}}),
+                             lexec_test::checked_receiver<set_value_t(int)>{&log});
+    lexec::start(op);
+    CHECK(log.value_count == 1);
+}
+
+TEST_CASE("a closure after on returns to the inner round trip's destination") {
+    auto work = lexec_test::loop_thread{};
+    auto current = lexec_test::loop_thread{};
+    auto const check = [&](auto child) {
+        auto const result = lexec::sync_wait(
+            lexec::on(work.scheduler(), std::move(child)) |
+            lexec::on(work.scheduler(), lexec::then([]() noexcept { return std::this_thread::get_id(); })) |
+            lexec::then([](auto id) noexcept { return std::pair{id, std::this_thread::get_id()}; }) |
+            lexec::write_env(lexec::prop{lexec::get_scheduler, current.scheduler()}));
+        REQUIRE(result.has_value());
+        auto const ran_on_work = std::get<0>(*result).first == work.id();
+        auto const returned_here = std::get<0>(*result).second == std::this_thread::get_id();
+        CHECK(ran_on_work);
+        CHECK(returned_here);
+    };
+    check(lexec::just());
+    check(lexec::when_all(lexec::just(), lexec::just()));
+}
+
+TEST_CASE("on can report its return scheduler before the child's allocator is available") {
+    auto const inner = lexec::let_value(lexec::just(), []() noexcept { return allocator_sender{}; });
+    auto const child = lexec::let_value(lexec::just(), [inner]() noexcept { return inner; });
+    auto const trip = lexec::on(lexec::inline_scheduler{}, child);
+    static_assert(std::is_invocable_v<lexec::get_completion_scheduler_t<set_value_t>, lexec::env_of_t<decltype(trip)>,
+                                     start_only>);
+    auto const result = lexec::sync_wait(trip | lexec::on(lexec::inline_scheduler{}, lexec::unstoppable) |
+                                         lexec::write_env(lexec::prop{lexec::get_allocator, std::allocator<int>{}}));
+    REQUIRE(result.has_value());
+    CHECK(std::get<0>(*result) == 42);
+}
+
+TEST_CASE("on after starts_on returns to the child's actual completion scheduler") {
+    auto source = lexec_test::loop_thread{};
+    auto work = lexec_test::loop_thread{};
+    auto scope = lexec::counting_scope{};
+    auto const check = [&](auto child, std::thread::id expected) {
+        auto const result = lexec::sync_wait(
+            lexec::starts_on(source.scheduler(), std::move(child)) |
+            lexec::then([]() noexcept { return std::this_thread::get_id(); }) |
+            lexec::on(work.scheduler(), lexec::then([](auto id) noexcept {
+                          return std::pair{id, std::this_thread::get_id()};
+                      })) |
+            lexec::then([](auto ids) noexcept { return std::tuple{ids.first, ids.second, std::this_thread::get_id()}; }));
+        REQUIRE(result.has_value());
+        auto const [before, inside, after] = std::get<0>(*result);
+        CHECK((before == expected));
+        CHECK((inside == work.id()));
+        CHECK((after == before));
+    };
+    auto trip = lexec::on(work.scheduler(), lexec::schedule(source.scheduler()));
+    check(scope.get_token().wrap(std::move(trip)), source.id());
+    auto destination = lexec_test::loop_thread{};
+    auto const there = lexec::schedule(destination.scheduler());
+    check(there, destination.id());
+    check(there | lexec::continues_on(lexec::inline_scheduler{}), destination.id());
+    check(there | lexec::continues_on(lexec::trampoline_scheduler{}), destination.id());
 }
 
 TEST_CASE("starts_on and on connect as const lvalues, as a loop connects its child each iteration") {
@@ -62,9 +179,10 @@ TEST_CASE("starts_on and on connect as const lvalues, as a loop connects its chi
 }
 
 TEST_CASE("on with a closure runs the closure on the scheduler and completes where the sender did") {
+    auto source = lexec_test::loop_thread{};
     auto other = lexec_test::loop_thread{};
     auto const result = lexec::sync_wait(
-        lexec::just(1) |
+        lexec::just(1) | lexec::continues_on(source.scheduler()) |
         lexec::on(other.scheduler(),
                   lexec::then([](int v) noexcept { return std::pair{v + 1, std::this_thread::get_id()}; })) |
         lexec::then([](std::pair<int, std::thread::id> step) noexcept {
@@ -72,8 +190,10 @@ TEST_CASE("on with a closure runs the closure on the scheduler and completes whe
         }));
     auto const [value, worker, finisher] = std::get<0>(*result);
     auto const ran_on_other = worker == other.id();
-    auto const returned_here = finisher == std::this_thread::get_id();
+    auto const returned_to_source = finisher == source.id();
     CHECK(value == 2);
     CHECK(ran_on_other);
-    CHECK(returned_here);
+    CHECK(returned_to_source);
 }
+
+} // namespace starts_on_test

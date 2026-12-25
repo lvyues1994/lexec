@@ -154,7 +154,17 @@ struct then_op {
 
 转发环境时，完成签名、完成域推导和运行时构造都以原始 `get_env` 表达式为准。返回左值时只借用 `const` 引用，提供者须保证环境在查询期间存活；返回纯右值时由包装器直接持有。`let_*` 在绑定到命名形参前就完成转发，避免把临时环境误判为左值。组合环境直接在 `detail::tuple` 的槽内构造；空元素也只有在可平凡复制和移动时才用空基类优化，避免在 `noexcept` 路径中复制或移动环境。
 
-普通适配器只传递可转发的查询，重复转发不复制底层环境。`when_all` / `when_any` 的停止令牌、`let_*` 和 `continues_on` 提供的调度信息优先；`write_env` 先查写入的环境，再查接收者的**全部**查询。
+普通适配器只传递可转发的查询，重复转发不复制底层环境。`when_all` / `when_any` 的停止令牌、`let_*` 和 `continues_on` 提供的调度信息优先。
+
+`write_env` 按 `[exec.write.env]` 先查本层写入的环境，未命中时只查接收者环境中可转发的查询。非转发属性可以直接写给 `read_env`，但在两者之间再插入一层 `write_env` 就不可见。完成签名推导和实际连接使用相同的过滤规则；未指定接收者环境时，lexec 仍可仅用写入层推导完成签名。
+
+`counting_scope` 令牌的 `wrap` 也会写入停止令牌。擦除 sender 需要的非转发属性应写在 `wrap` 内侧；写在外侧时即使能得到完成签名，`is_sender_to_v` 也会因缺少必需查询而返回 `false`。
+
+`env::query` 按 `[exec.env]` 用具名的标签左值和完美转发的参数依次查找。首个可调用的表达式决定返回类型（包括引用）和 `noexcept`；未命中时通过 SFINAE 排除该重载。`fwd_env`、`env_ref` 和 `hide_sched_env` 保留所转发查询的异常约定。启用异常时，`read_env` 通过 `set_error_t(std::exception_ptr)` 报告自定义查询抛出的异常；禁用异常时不添加这条签名。调度器、停止令牌和分配器查询仍必须不抛异常。
+
+`on` 的默认变换按 C++26 `[exec.on]` 选择返回调度器。`on(sch, sndr)` 取接收者的 `get_start_scheduler(env)`，嵌套时也向外层报告这一成功完成位置。`on(sndr, sch, closure)` 在移动前驱前查 `get_completion_scheduler<set_value_t>(get_env(sndr), env)`。缺少对应调度器时默认变换不可用，`is_sender_in_v` 为 `false`，不再回退到 `get_scheduler`。`just` 通过 `inline_attrs` 用 `get_scheduler(env)` 回答完成调度器查询，是前驱自己的规则。
+
+`starts_on(sch, child)` 改变的是子任务的启动位置，不保证子任务也在那里完成。后续闭包查询成功完成位置时，`starts_on` 在与降级后的 `let_value` 相同的调度环境中询问子任务。若 `continues_on` 的目标是 `inline_scheduler` 或 `trampoline_scheduler`，调度操作在前驱完成的线程上启动，不会切回外层的启动线程。
 
 不用就不付费：
 

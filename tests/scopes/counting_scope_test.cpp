@@ -54,6 +54,38 @@ struct move_probe {
     bool const &fail;
 };
 
+struct copying_sender {
+    using sender_concept = lexec::sender_t;
+    using completion_signatures = lexec::completion_signatures<set_value_t(int)>;
+
+    template <class Rcvr, std::enable_if_t<std::is_copy_constructible_v<Rcvr>, int> = 0>
+    auto connect(Rcvr rcvr) const {
+        return lexec::connect(lexec::just(42), rcvr);
+    }
+};
+
+struct copying_domain {
+    template <class Sndr, class Env, std::enable_if_t<std::is_same_v<lexec::tag_of_t<Sndr>, lexec::write_env_t>, int> = 0>
+    static copying_sender transform_sender(lexec::start_t, Sndr &&, Env const &) noexcept {
+        return {};
+    }
+};
+
+struct move_only_sink {
+    using receiver_concept = lexec::receiver_t;
+    move_only_sink(int &result_, lexec::inplace_stop_token token_) noexcept : result(result_), token(token_) {}
+    move_only_sink(move_only_sink &&) = default;
+
+    auto get_env() const noexcept {
+        return lexec::env{lexec::prop{lexec::get_domain, copying_domain{}}, lexec::prop{lexec::get_stop_token, token}};
+    }
+
+    void set_value(int const v) && noexcept { result = v; }
+
+    int &result;
+    lexec::inplace_stop_token token;
+};
+
 } // namespace
 
 // The allocator is part of the environment of let_stopped's receiver archetype,
@@ -343,6 +375,17 @@ TEST_CASE("a consumer's stop request completes the future with stopped while the
     loop.run();
     CHECK(ran);
     CHECK(lexec::sync_wait(scope.join()).has_value());
+}
+
+TEST_CASE("a scope with two stop sources probes the proxy, not the move-only final receiver") {
+    auto scope = lexec::counting_scope{};
+    auto source = lexec::inplace_stop_source{};
+    auto const wrapped = scope.get_token().wrap(lexec::just(42));
+    static_assert(lexec::is_sender_to_v<decltype(wrapped) &, move_only_sink>);
+    auto result = 0;
+    auto op = lexec::connect(wrapped, move_only_sink{result, source.get_token()});
+    lexec::start(op);
+    CHECK(result == 42);
 }
 
 // Either stop request completes the wrapped sender inside the stop source that the
