@@ -2,6 +2,7 @@
 
 #include <doctest/doctest.h>
 
+#include <memory>
 #include <type_traits>
 
 namespace {
@@ -37,6 +38,29 @@ static_assert(std::is_same_v<decltype(lexec::get_domain(lexec::prop{lexec::get_s
 using run_loop_scheduler = lexec::detail::run_loop_scheduler;
 using sched_env_t = lexec::env<lexec::detail::sched_env<run_loop_scheduler>, domain_env_t>;
 static_assert(std::is_same_v<decltype(lexec::get_domain(std::declval<sched_env_t>())), default_domain>);
+
+// That domain is asked with the receiver's forwarded environment, so one that depends on
+// it is found (cplusplus/sender-receiver#379).
+struct allocator_domain_scheduler {
+    using scheduler_concept = lexec::scheduler_t;
+
+    auto schedule() const noexcept { return lexec::schedule(lexec::inline_scheduler{}); }
+    bool operator==(allocator_domain_scheduler const &) const noexcept { return true; }
+    bool operator!=(allocator_domain_scheduler const &) const noexcept { return false; }
+
+    template <class Env, std::enable_if_t<std::is_invocable_v<lexec::get_allocator_t, Env const &>, int> = 0>
+    test_domain query(get_completion_domain_t<set_value_t>, Env const &) const noexcept {
+        return {};
+    }
+};
+using allocator_domain_attrs = lexec::prop<lexec::get_completion_scheduler_t<set_value_t>, allocator_domain_scheduler>;
+template <class Env>
+using allocator_domain_let_env = lexec::detail::let_env_t<set_value_t, allocator_domain_attrs, Env>;
+using allocator_env_t = lexec::prop<lexec::get_allocator_t, std::allocator<int>>;
+static_assert(
+    std::is_same_v<decltype(lexec::get_domain(std::declval<allocator_domain_let_env<allocator_env_t>>())), test_domain>);
+static_assert(
+    std::is_same_v<decltype(lexec::get_domain(std::declval<allocator_domain_let_env<lexec::env<>>>())), default_domain>);
 
 // just completes wherever it is started, so its completion domain is the start's.
 using just_attrs = lexec::env_of_t<decltype(lexec::just(1))>;
