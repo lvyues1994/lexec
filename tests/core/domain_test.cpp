@@ -25,8 +25,11 @@ using domain_env_t = decltype(domain_env);
 
 static_assert(std::is_same_v<decltype(lexec::get_domain(lexec::env<>{})), default_domain>);
 static_assert(std::is_same_v<decltype(lexec::get_domain(domain_env)), test_domain>);
-static_assert(std::is_same_v<decltype(lexec::get_domain(lexec::prop{lexec::get_scheduler, domain_scheduler{}})),
+// Without a domain of its own, an environment's domain is its start scheduler's.
+static_assert(std::is_same_v<decltype(lexec::get_domain(lexec::prop{lexec::get_start_scheduler, domain_scheduler{}})),
                              test_domain>);
+static_assert(std::is_same_v<decltype(lexec::get_domain(lexec::prop{lexec::get_scheduler, domain_scheduler{}})),
+                             default_domain>);
 
 // just completes wherever it is started, so its completion domain is the start's.
 using just_attrs = lexec::env_of_t<decltype(lexec::just(1))>;
@@ -67,8 +70,10 @@ static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_valu
 
 TEST_CASE("get_completion_scheduler of an inline sender is the scheduler it is started on") {
     auto loop = lexec::run_loop{};
+    auto current = lexec::run_loop{};
     auto const scheduler = loop.get_scheduler();
-    auto const env = lexec::prop{lexec::get_scheduler, scheduler};
+    auto const env = lexec::env{lexec::prop{lexec::get_scheduler, current.get_scheduler()},
+                                lexec::prop{lexec::get_start_scheduler, scheduler}};
     auto const reported = lexec::get_completion_scheduler<set_value_t>(lexec::get_env(lexec::just(1)), env);
     auto const is_started_scheduler = reported == scheduler;
     CHECK(is_started_scheduler);

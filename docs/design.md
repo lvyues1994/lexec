@@ -162,7 +162,9 @@ struct then_op {
 
 `env::query` 按 `[exec.env]` 用具名的标签左值和完美转发的参数依次查找。首个可调用的表达式决定返回类型（包括引用）和 `noexcept`；未命中时通过 SFINAE 排除该重载。`fwd_env`、`env_ref` 和 `hide_sched_env` 保留所转发查询的异常约定。启用异常时，`read_env` 通过 `set_error_t(std::exception_ptr)` 报告自定义查询抛出的异常；禁用异常时不添加这条签名。调度器、停止令牌和分配器查询仍必须不抛异常。
 
-`on` 的默认变换按 C++26 `[exec.on]` 选择返回调度器。`on(sch, sndr)` 取接收者的 `get_start_scheduler(env)`，嵌套时也向外层报告这一成功完成位置。`on(sndr, sch, closure)` 在移动前驱前查 `get_completion_scheduler<set_value_t>(get_env(sndr), env)`。缺少对应调度器时默认变换不可用，`is_sender_in_v` 为 `false`，不再回退到 `get_scheduler`。`just` 通过 `inline_attrs` 用 `get_scheduler(env)` 回答完成调度器查询，是前驱自己的规则。
+`on` 的默认变换按 C++26 `[exec.on]` 选择返回调度器。`on(sch, sndr)` 取接收者的 `get_start_scheduler(env)`，嵌套时也向外层报告这一成功完成位置。`on(sndr, sch, closure)` 在移动前驱前查 `get_completion_scheduler<set_value_t>(get_env(sndr), env)`。缺少对应调度器时默认变换不可用，`is_sender_in_v` 为 `false`，不再回退到 `get_scheduler`。`just` 通过 `inline_attrs` 用 `get_start_scheduler(env)` 回答完成调度器查询，是前驱自己的规则。
+
+就地完成的 sender（`just`、`read_env`，以及 `inline_scheduler` 和 `trampoline_scheduler` 的调度 sender）在启动它的执行代理上完成，因此按 cplusplus/sender-receiver#365 以 `get_start_scheduler(env)` 报告完成调度器，而不是 `get_scheduler(env)`；用 `write_env` 只改写其中一个时两者会不同。只有 `get_scheduler` 的环境不能让这类 sender 报告完成调度器。环境自身不回答 `get_domain` 时，`get_domain(env)` 取启动调度器的完成域。`hide_sched_env` 同时隐藏 `get_scheduler`、`get_start_scheduler` 和 `get_domain`，向调度器询问自身时不会递归回到环境。
 
 `starts_on(sch, child)` 改变的是子任务的启动位置，不保证子任务也在那里完成。后续闭包查询成功完成位置时，`starts_on` 在与降级后的 `let_value` 相同的调度环境中询问子任务。若 `continues_on` 的目标是 `inline_scheduler` 或 `trampoline_scheduler`，调度操作在前驱完成的线程上启动，不会切回外层的启动线程。
 

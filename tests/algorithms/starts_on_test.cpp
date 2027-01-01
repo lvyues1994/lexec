@@ -34,9 +34,10 @@ static_assert(not std::is_invocable_v<lexec::connect_t, round_trip, lexec_test::
 template <class Child>
 using with_closure = decltype(lexec::on(std::declval<Child>(), lexec::inline_scheduler{}, lexec::unstoppable));
 
-// just answers the completion query via get_scheduler; a sender without attributes cannot.
-static_assert(lexec::is_sender_in_v<with_closure<decltype(lexec::just(1))>, current_only>);
-static_assert(not lexec::is_sender_in_v<with_closure<decltype(lexec::just(1))>, start_only>);
+// just completes where it is started, so it answers the completion query with the start
+// scheduler. The current scheduler alone does not tell, nor does a sender without attributes.
+static_assert(lexec::is_sender_in_v<with_closure<decltype(lexec::just(1))>, start_only>);
+static_assert(not lexec::is_sender_in_v<with_closure<decltype(lexec::just(1))>, current_only>);
 static_assert(not lexec::is_sender_in_v<with_closure<lexec_test::value_or_stopped_sender>,
                                        lexec::env<current_only, start_only>>);
 static_assert(lexec::is_sender_in_v<with_closure<round_trip>, start_only>);

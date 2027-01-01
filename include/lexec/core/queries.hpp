@@ -90,14 +90,14 @@ struct get_domain_t;
 
 namespace detail {
 
-// HIDE-SCHED: the environment without its scheduler and domain, so that asking the
-// current scheduler about itself cannot recurse back into the environment.
+// HIDE-SCHED: the environment without its schedulers and domain, so that asking a
+// scheduler of the environment about itself cannot recurse back into the environment.
 template <class Env>
 struct hide_sched_env {
     Env const *target;
 
     template <class Query, class... Args,
-              std::enable_if_t<not is_one_of_v<Query, get_scheduler_t, get_domain_t> and
+              std::enable_if_t<not is_one_of_v<Query, get_scheduler_t, get_start_scheduler_t, get_domain_t> and
                                    can_relay_query_v<Env, Query, Args...>,
                                int> = 0>
     constexpr decltype(auto) query(Query query_tag, Args &&...args) const

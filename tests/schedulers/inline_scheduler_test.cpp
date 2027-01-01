@@ -47,6 +47,11 @@ static_assert(std::is_same_v<decltype(lexec::get_scheduler(lexec::prop{lexec::ge
 static_assert(std::is_same_v<decltype(lexec::get_scheduler(lexec::prop{lexec::get_scheduler, lexec::inline_scheduler{}})),
                              lexec::inline_scheduler>);
 
+// An inline completion happens on the start scheduler; the current scheduler alone does not say where.
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_value_t>,
+                                      lexec::env_of_t<lexec::detail::inline_sender>,
+                                      lexec::prop<lexec::get_scheduler_t, target_scheduler>>);
+
 } // namespace
 
 TEST_CASE("inline_scheduler completes schedule() during start") {
@@ -60,9 +65,13 @@ TEST_CASE("inline_scheduler completes schedule() during start") {
 
 TEST_CASE("inline_scheduler reports the scheduler it was started on as its completion scheduler") {
     auto loop = lexec::run_loop{};
+    auto current = lexec::run_loop{};
     auto const scheduler = loop.get_scheduler();
-    auto const reported = lexec::get_completion_scheduler<set_value_t>(
-        lexec::get_env(lexec::schedule(lexec::inline_scheduler{})), lexec::prop{lexec::get_scheduler, scheduler});
+    // The start scheduler, not the environment's current one, is where an inline completion happens.
+    auto const env = lexec::env{lexec::prop{lexec::get_scheduler, current.get_scheduler()},
+                                lexec::prop{lexec::get_start_scheduler, scheduler}};
+    auto const reported =
+        lexec::get_completion_scheduler<set_value_t>(lexec::get_env(lexec::schedule(lexec::inline_scheduler{})), env);
     auto const is_started_scheduler = reported == scheduler;
     CHECK(is_started_scheduler);
 }
