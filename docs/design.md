@@ -164,7 +164,7 @@ struct then_op {
 
 `on` 的默认变换按 C++26 `[exec.on]` 选择返回调度器。`on(sch, sndr)` 取接收者的 `get_start_scheduler(env)`，`on(sndr, sch, closure)` 在移动前驱前查 `get_completion_scheduler<set_value_t>(get_env(sndr), env)`。缺少对应调度器时默认变换不可用，`is_sender_in_v` 为 `false`，不再回退到 `get_scheduler`。`just` 通过 `inline_attrs` 用 `get_start_scheduler(env)` 回答完成调度器查询，是前驱自己的规则。
 
-`on` 在连接时才降级，所以它对各通道完成调度器和完成域的查询，都由它在同一环境中会降级成的 sender 回答（同 stdexec）；降级时用不复制子任务的替身代替子任务。返回调度器是同线程调度器时不会切回，完成位置就是前一步的完成位置。闭包形式返回到其它调度器时，由返回调度器自己回答，不必复制闭包，只能移动的闭包也能报告完成调度器；返回到同线程调度器时要把闭包作用到替身上，闭包须可复制。其它可转发查询交给子任务。
+`on` 在连接时才降级，所以它对各通道完成调度器和完成域的查询，都由它在同一环境中会降级成的 sender 回答（同 stdexec）；降级时用不复制子任务的替身代替子任务。返回调度器是同线程调度器时不会切回，完成位置就是前一步的完成位置。闭包形式返回到其它调度器时，由返回调度器自己回答，不调用闭包，只能移动或只能按右值调用的闭包也能报告完成调度器；返回到同线程调度器时要经常量引用把闭包作用到替身上，这可能复制闭包持有的参数。查询是 `noexcept` 的，所以只有这样调用合法且不会抛异常时才回答完成调度器，否则不回答；完成域只在类型上计算，不受此限。为此，`on` 降级路径上构造 sender 的调用（`partial_closure`、`data_adaptor`、`continues_on`、`schedule_from`、`starts_on`、`on`、`unstoppable`）都标注了条件 `noexcept`；未标注的闭包保守地不回答。其它可转发查询交给子任务。
 
 就地完成的 sender（`just`、`read_env`，以及 `inline_scheduler` 和 `trampoline_scheduler` 的调度 sender）在启动它的执行代理上完成，因此按 cplusplus/sender-receiver#365 以 `get_start_scheduler(env)` 报告完成调度器，而不是 `get_scheduler(env)`；用 `write_env` 只改写其中一个时两者会不同。只有 `get_scheduler` 的环境不能让这类 sender 报告完成调度器。环境自身不回答 `get_domain` 时，`get_domain(env)` 取启动调度器的完成域。`hide_sched_env` 同时隐藏 `get_scheduler`、`get_start_scheduler` 和 `get_domain`，向调度器询问自身时不会递归回到环境。
 

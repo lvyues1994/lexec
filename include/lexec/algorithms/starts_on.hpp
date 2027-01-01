@@ -263,7 +263,9 @@ struct impls_for<starts_on_t> : starts_on_impls {};
 struct starts_on_t {
     template <class Sch, class Sndr, std::enable_if_t<is_scheduler_v<Sch> and is_sender_v<Sndr>, int> = 0>
     constexpr auto operator()(Sch &&sch, Sndr &&sndr) const
-        -> detail::basic_sender<starts_on_t, std::decay_t<Sch>, std::decay_t<Sndr>> {
+        noexcept(std::is_nothrow_constructible_v<std::decay_t<Sch>, Sch> and
+                 std::is_nothrow_constructible_v<std::decay_t<Sndr>, Sndr>)
+            -> detail::basic_sender<starts_on_t, std::decay_t<Sch>, std::decay_t<Sndr>> {
         return {static_cast<Sch &&>(sch), {{static_cast<Sndr &&>(sndr)}}};
     }
 
@@ -277,27 +279,29 @@ inline constexpr starts_on_t starts_on{};
 
 namespace detail {
 
-template <class Data, class Child, class Env>
-constexpr bool can_lower_on() noexcept {
-    if constexpr (is_scheduler_v<remove_cvref_t<Data>>) {
-        return std::is_invocable_v<get_start_scheduler_t, Env const &>;
-    } else {
-        return std::is_invocable_v<get_completion_scheduler_t<set_value_t>, env_of_t<Child>, Env const &>;
-    }
-}
+// The scheduler on(sndr, sch, closure) returns to: the one its child completes on.
+template <class Child, class Env>
+using on_return_scheduler_t = completion_scheduler_result_t<set_value_t, env_of_t<Child>, Env>;
 
 // Lowers on from its data and child, so that it can also be lowered with a stand-in for
-// the child.
-template <class Data, class Child, class Env, std::enable_if_t<can_lower_on<Data, Child, Env>(), int> = 0>
-constexpr auto lower_on(Data &&data, Child &&child, Env const &env) {
-    if constexpr (is_scheduler_v<remove_cvref_t<Data>>) {
-        auto orig = get_start_scheduler(env);
-        return continues_on(starts_on(static_cast<Data &&>(data), static_cast<Child &&>(child)), std::move(orig));
-    } else {
-        auto const orig = get_completion_scheduler<set_value_t>(lexec::get_env(child), env);
-        return continues_on(static_cast<Data &&>(data).closure(continues_on(static_cast<Child &&>(child), data.sch)),
-                            orig);
-    }
+// the child. Where the lowering is not valid, neither overload is viable, so that asking
+// whether it is does not fail.
+template <class Sch, class Child, class Env, std::enable_if_t<is_scheduler_v<remove_cvref_t<Sch>>, int> = 0>
+constexpr auto lower_on(Sch &&sch, Child &&child, Env const &env) noexcept(
+    noexcept(continues_on(starts_on(static_cast<Sch &&>(sch), static_cast<Child &&>(child)), get_start_scheduler(env))))
+    -> decltype(continues_on(starts_on(static_cast<Sch &&>(sch), static_cast<Child &&>(child)), get_start_scheduler(env))) {
+    return continues_on(starts_on(static_cast<Sch &&>(sch), static_cast<Child &&>(child)), get_start_scheduler(env));
+}
+
+template <class Data, class Child, class Env, std::enable_if_t<not is_scheduler_v<remove_cvref_t<Data>>, int> = 0>
+constexpr auto lower_on(Data &&data, Child &&child, Env const &env) noexcept(
+    noexcept(continues_on(static_cast<Data &&>(data).closure(continues_on(static_cast<Child &&>(child), data.sch)),
+                          std::declval<on_return_scheduler_t<Child, Env> const &>())))
+    -> decltype(continues_on(static_cast<Data &&>(data).closure(continues_on(static_cast<Child &&>(child), data.sch)),
+                             std::declval<on_return_scheduler_t<Child, Env> const &>())) {
+    // Asked before the child moves.
+    auto const orig = get_completion_scheduler<set_value_t>(lexec::get_env(child), env);
+    return continues_on(static_cast<Data &&>(data).closure(continues_on(static_cast<Child &&>(child), data.sch)), orig);
 }
 
 // Stands in for on's child when on is lowered to answer a query about its completions:
@@ -326,8 +330,8 @@ struct on_child_proxy {
 // on is lowered before it is connected, so what it reports about its completions is what
 // the sender it is lowered to would report in the same environment (as in stdexec). Its
 // other queries are its child's. A return to a scheduler that is not a same-thread one
-// answers for itself, as continues_on's does: the closure form then needs no copy of its
-// closure, which can be move-only.
+// answers for itself, as continues_on's does: the closure form then does not call its
+// closure, which can be move-only or callable only as an rvalue.
 template <class Data, class Child>
 struct on_attrs {
     using child_attrs = fwd_env_t<env_of_t<Child const &>>;
@@ -337,8 +341,11 @@ struct on_attrs {
     child_attrs attrs;
 
     template <class Env>
-    using lowered_attrs_t = env_of_t<decltype(detail::lower_on(
-        std::declval<Data const &>(), std::declval<on_child_proxy<Child>>(), std::declval<Env const &>()))>;
+    using lowered_t = decltype(detail::lower_on(std::declval<Data const &>(), std::declval<on_child_proxy<Child>>(),
+                                                std::declval<Env const &>()));
+
+    template <class Env>
+    using lowered_attrs_t = env_of_t<lowered_t<Env>>;
 
     // The scheduler the closure form returns to.
     template <class Env>
@@ -363,10 +370,20 @@ struct on_attrs {
     struct lowering_answers<Query, Env, std::void_t<lowered_attrs_t<Env>>>
         : std::bool_constant<has_try_query_v<lowered_attrs_t<Env>, Query, Env const &>> {};
 
-    // Lowering the closure form here copies the closure.
+    // Lowering the closure form here calls the closure through a const reference, which can
+    // copy what the closure holds. A completion scheduler is found that way only when it
+    // cannot throw, as the query cannot; domains are only computed. The scheduler form
+    // copies nothing but schedulers, which do not throw, and the stand-in's pointer.
+    template <class Env>
+    struct lowers_nothrow
+        : std::bool_constant<noexcept(detail::lower_on(std::declval<Data const &>(), std::declval<on_child_proxy<Child>>(),
+                                                       std::declval<Env const &>()))> {};
+
     template <class Query, class Env>
     struct answered_by_lowering
-        : std::conditional_t<std::is_copy_constructible_v<Data>, lowering_answers<Query, Env>, std::false_type> {};
+        : std::conjunction<lowering_answers<Query, Env>,
+                           std::disjunction<std::bool_constant<is_scheduler_v<Data> or is_completion_domain_query_v<Query>>,
+                                            lowers_nothrow<Env>>> {};
 
     template <class Query, class Env>
     using answers = std::conjunction<std::bool_constant<is_completion_query_v<Query>>,
@@ -423,7 +440,9 @@ inline constexpr bool can_connect_children_v<Sndr, Rcvr, basic_sender<on_t, Data
 struct on_t {
     template <class Sch, class Sndr, std::enable_if_t<is_scheduler_v<Sch> and is_sender_v<Sndr>, int> = 0>
     constexpr auto operator()(Sch &&sch, Sndr &&sndr) const
-        -> detail::basic_sender<on_t, std::decay_t<Sch>, std::decay_t<Sndr>> {
+        noexcept(std::is_nothrow_constructible_v<std::decay_t<Sch>, Sch> and
+                 std::is_nothrow_constructible_v<std::decay_t<Sndr>, Sndr>)
+            -> detail::basic_sender<on_t, std::decay_t<Sch>, std::decay_t<Sndr>> {
         return {static_cast<Sch &&>(sch), {{static_cast<Sndr &&>(sndr)}}};
     }
 
@@ -431,7 +450,10 @@ struct on_t {
               std::enable_if_t<is_sender_v<Sndr> and is_scheduler_v<Sch> and detail::is_sender_adaptor_closure_v<Closure>,
                                int> = 0>
     constexpr auto operator()(Sndr &&sndr, Sch &&sch, Closure &&closure) const
-        -> detail::basic_sender<on_t, detail::on_data<std::decay_t<Sch>, std::decay_t<Closure>>, std::decay_t<Sndr>> {
+        noexcept(std::is_nothrow_constructible_v<std::decay_t<Sch>, Sch> and
+                 std::is_nothrow_constructible_v<std::decay_t<Closure>, Closure> and
+                 std::is_nothrow_constructible_v<std::decay_t<Sndr>, Sndr>)
+            -> detail::basic_sender<on_t, detail::on_data<std::decay_t<Sch>, std::decay_t<Closure>>, std::decay_t<Sndr>> {
         return {{static_cast<Sch &&>(sch), static_cast<Closure &&>(closure)}, {{static_cast<Sndr &&>(sndr)}}};
     }
 

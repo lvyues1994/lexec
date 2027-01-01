@@ -273,7 +273,8 @@ struct impls_for<schedule_from_t> : schedule_from_impls {};
 
 struct schedule_from_t {
     template <class Sndr, std::enable_if_t<is_sender_v<Sndr>, int> = 0>
-    constexpr auto operator()(Sndr &&sndr) const -> detail::basic_sender<schedule_from_t, detail::no_data, std::decay_t<Sndr>> {
+    constexpr auto operator()(Sndr &&sndr) const noexcept(std::is_nothrow_constructible_v<std::decay_t<Sndr>, Sndr>)
+        -> detail::basic_sender<schedule_from_t, detail::no_data, std::decay_t<Sndr>> {
         return {{}, {{static_cast<Sndr &&>(sndr)}}};
     }
 };
@@ -285,8 +286,10 @@ inline constexpr schedule_from_t schedule_from{};
 struct continues_on_t {
     template <class Sndr, class Sch, std::enable_if_t<is_sender_v<Sndr> and is_scheduler_v<Sch>, int> = 0>
     constexpr auto operator()(Sndr &&sndr, Sch &&sch) const
-        -> detail::basic_sender<continues_on_t, std::decay_t<Sch>,
-                                detail::basic_sender<schedule_from_t, detail::no_data, std::decay_t<Sndr>>> {
+        noexcept(std::is_nothrow_constructible_v<std::decay_t<Sch>, Sch> and
+                 std::is_nothrow_constructible_v<std::decay_t<Sndr>, Sndr>)
+            -> detail::basic_sender<continues_on_t, std::decay_t<Sch>,
+                                    detail::basic_sender<schedule_from_t, detail::no_data, std::decay_t<Sndr>>> {
         return {static_cast<Sch &&>(sch), {{schedule_from(static_cast<Sndr &&>(sndr))}}};
     }
 

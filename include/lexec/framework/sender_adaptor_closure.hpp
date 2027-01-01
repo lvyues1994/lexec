@@ -25,13 +25,15 @@ struct partial_closure : sender_adaptor_closure<partial_closure<Tag, Args...>> {
     tuple<Args...> args;
 
     template <class Sndr>
-    constexpr auto operator()(Sndr &&sndr) && -> call_result_t<Tag, Sndr, Args...> {
+    constexpr auto operator()(Sndr &&sndr) && noexcept(is_nothrow_callable_v<Tag, Sndr, Args...>)
+        -> call_result_t<Tag, Sndr, Args...> {
         return static_cast<tuple<Args...> &&>(args).apply(
             [&sndr](Args &&...as) { return Tag{}(static_cast<Sndr &&>(sndr), static_cast<Args &&>(as)...); });
     }
 
     template <class Sndr>
-    constexpr auto operator()(Sndr &&sndr) const & -> call_result_t<Tag, Sndr, Args const &...> {
+    constexpr auto operator()(Sndr &&sndr) const & noexcept(is_nothrow_callable_v<Tag, Sndr, Args const &...>)
+        -> call_result_t<Tag, Sndr, Args const &...> {
         return args.apply([&sndr](Args const &...as) { return Tag{}(static_cast<Sndr &&>(sndr), as...); });
     }
 };
@@ -47,7 +49,9 @@ template <class Tag>
 struct data_adaptor {
     template <class Sndr, class Data, std::enable_if_t<is_sender_v<Sndr>, int> = 0>
     constexpr auto operator()(Sndr &&sndr, Data &&data) const
-        -> basic_sender<Tag, std::decay_t<Data>, std::decay_t<Sndr>> {
+        noexcept(std::is_nothrow_constructible_v<std::decay_t<Data>, Data> and
+                 std::is_nothrow_constructible_v<std::decay_t<Sndr>, Sndr>)
+            -> basic_sender<Tag, std::decay_t<Data>, std::decay_t<Sndr>> {
         return {static_cast<Data &&>(data), {{static_cast<Sndr &&>(sndr)}}};
     }
 

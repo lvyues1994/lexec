@@ -161,6 +161,31 @@ using move_only_closure =
     decltype(lexec::on(lexec::just(), std::declval<run_loop_scheduler>(), lexec::then(std::declval<move_only_value>())));
 static_assert(std::is_same_v<completion_scheduler_in<set_value_t, move_only_closure, run_loop_start>, run_loop_scheduler>);
 
+// A same-thread return is found by calling the closure through a const reference: only
+// where that is valid and cannot throw, as the query cannot. Domains are only computed.
+struct rvalue_only_closure : lexec::sender_adaptor_closure<rvalue_only_closure> {
+    template <class Sndr>
+    auto operator()(Sndr &&sndr) && noexcept -> decltype(lexec::unstoppable(std::declval<Sndr>())) {
+        return lexec::unstoppable(static_cast<Sndr &&>(sndr));
+    }
+};
+struct throwing_copy {
+    throwing_copy() = default;
+    throwing_copy(throwing_copy const &) noexcept(false) {}
+    throwing_copy(throwing_copy &&) = default;
+    void operator()() const noexcept {}
+};
+template <class Closure>
+using same_thread_return = decltype(lexec::on(lexec::just(), lexec::inline_scheduler{}, std::declval<Closure>()));
+using throwing_copy_return = same_thread_return<decltype(lexec::then(throwing_copy{}))>;
+static_assert(std::is_same_v<completion_scheduler_in<set_value_t, same_thread_return<lexec::unstoppable_t>, start_only>,
+                             lexec::inline_scheduler>);
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_value_t>,
+                                      lexec::env_of_t<same_thread_return<rvalue_only_closure>>, start_only>);
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_value_t>, lexec::env_of_t<throwing_copy_return>,
+                                      start_only>);
+static_assert(std::is_same_v<completion_domain_in<set_value_t, throwing_copy_return, start_only>, lexec::default_domain>);
+
 TEST_CASE("starts_on starts the sender on the scheduler, which it sees as current") {
     auto other = lexec_test::loop_thread{};
     auto const result = lexec::sync_wait(lexec::starts_on(
