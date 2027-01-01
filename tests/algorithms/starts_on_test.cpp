@@ -63,18 +63,17 @@ struct pass_on {
     auto operator()(int const v) const noexcept { return lexec::just(v); }
 };
 
-// Asking where a sender completes does not connect a child that needs the allocator the
-// environment lacks, even through a same-thread destination, an on, or a destination that
-// hides where errors happen.
+// Asking where a sender completes with a value does not connect a child that needs the
+// allocator the environment lacks, even through a same-thread destination or an on, and
+// neither does asking about errors where a destination hides where they happen. A
+// same-thread destination says no more than its predecessor does.
 using allocator_let = decltype(lexec::let_value(lexec::just(), make_allocator_sender{}));
 using after_allocator_let = decltype(lexec::let_value(std::declval<allocator_let>(), pass_on{}));
 using allocator_let_inline =
     decltype(std::declval<after_allocator_let>() | lexec::continues_on(lexec::inline_scheduler{}));
-static_assert(std::is_invocable_v<lexec::get_completion_scheduler_t<set_value_t>, lexec::env_of_t<allocator_let_inline>,
-                                  start_only>);
-static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<lexec::set_error_t>,
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_value_t>,
                                       lexec::env_of_t<allocator_let_inline>, start_only>);
-static_assert(std::is_invocable_v<
+static_assert(not std::is_invocable_v<
               lexec::get_completion_scheduler_t<set_value_t>,
               lexec::env_of_t<decltype(lexec::on(lexec::inline_scheduler{}, std::declval<after_allocator_let>()))>,
               start_only>);
@@ -101,10 +100,14 @@ struct borrowed_query {
 using borrowed_trip = decltype(lexec::on(lexec::inline_scheduler{}, lexec::read_env(borrowed_query{})));
 static_assert(lexec::is_sender_in_v<with_closure<borrowed_trip>, pinned_env const &>);
 
-// starts_on's initial schedule also supplies a start scheduler without an ambient one.
+// starts_on's initial schedule also supplies a start scheduler without an ambient one, when
+// it says where it completes: a same-thread scheduler does not.
+using run_loop_launch = decltype(lexec::starts_on(std::declval<lexec::detail::run_loop_scheduler>(),
+                                                  lexec::read_env(lexec::get_start_scheduler)));
+static_assert(lexec::is_sender_in_v<run_loop_launch, lexec::env<>>);
 using inline_launch =
     decltype(lexec::starts_on(lexec::inline_scheduler{}, lexec::read_env(lexec::get_start_scheduler)));
-static_assert(lexec::is_sender_in_v<inline_launch, lexec::env<>>);
+static_assert(not lexec::is_sender_in_v<inline_launch, lexec::env<>>);
 
 template <class Tag, class Sndr, class Env>
 using completion_scheduler_in = decltype(lexec::get_completion_scheduler<Tag>(std::declval<lexec::env_of_t<Sndr>>(),
@@ -187,6 +190,14 @@ static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_valu
                                       start_only>);
 static_assert(std::is_same_v<completion_domain_in<set_value_t, throwing_copy_return, start_only>, lexec::default_domain>);
 
+// A loop closure connects its child again as an lvalue for each iteration, which the
+// stand-in for the child supports as the child does.
+using stoppable_start_only =
+    lexec::env<start_only, lexec::prop<lexec::get_stop_token_t, lexec::inplace_stop_token>>;
+using looped_return = same_thread_return<decltype(lexec::repeat_n(1))>;
+static_assert(std::is_same_v<completion_domain_in<lexec::set_stopped_t, looped_return, stoppable_start_only>,
+                             lexec::default_domain>);
+
 TEST_CASE("starts_on starts the sender on the scheduler, which it sees as its start scheduler only") {
     auto other = lexec_test::loop_thread{};
     auto const result = lexec::sync_wait(lexec::starts_on(
@@ -250,7 +261,7 @@ TEST_CASE("on can report its return scheduler before the child's allocator is av
     auto const child = lexec::let_value(lexec::just(), [inner]() noexcept { return inner; });
     auto const trip = lexec::on(lexec::inline_scheduler{}, child);
     static_assert(std::is_invocable_v<lexec::get_completion_scheduler_t<set_value_t>, lexec::env_of_t<decltype(trip)>,
-                                     start_only>);
+                                     run_loop_start>);
     auto const result = lexec::sync_wait(trip | lexec::on(lexec::inline_scheduler{}, lexec::unstoppable) |
                                          lexec::write_env(lexec::prop{lexec::get_allocator, std::allocator<int>{}}));
     REQUIRE(result.has_value());

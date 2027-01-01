@@ -58,13 +58,67 @@ struct start_probe_scheduler {
     friend bool operator!=(start_probe_scheduler, start_probe_scheduler) noexcept { return false; }
 };
 
+using run_loop_scheduler = lexec::detail::run_loop_scheduler;
+
+// Completes with a value on one scheduler; a stopped completion of its own would come
+// from another of the same type.
+struct split_attrs {
+    run_loop_scheduler value;
+    run_loop_scheduler stopped;
+
+    run_loop_scheduler query(lexec::get_completion_scheduler_t<lexec::set_value_t>) const noexcept { return value; }
+    run_loop_scheduler query(lexec::get_completion_scheduler_t<lexec::set_stopped_t>) const noexcept { return stopped; }
+};
+
+struct split_sender {
+    using sender_concept = lexec::sender_t;
+    using completion_signatures = lexec::completion_signatures<lexec::set_value_t(), lexec::set_stopped_t()>;
+
+    split_attrs get_env() const noexcept { return attrs; }
+
+    template <class Rcvr>
+    auto connect(Rcvr rcvr) const noexcept {
+        return lexec::connect(lexec::just(), std::move(rcvr));
+    }
+
+    split_attrs attrs;
+};
+
+struct throwing_move {
+    throwing_move() = default;
+    throwing_move(throwing_move &&) noexcept(false) {}
+};
+
+struct value_attrs {
+    run_loop_scheduler value;
+
+    run_loop_scheduler query(lexec::get_completion_scheduler_t<lexec::set_value_t>) const noexcept { return value; }
+};
+
+// Its value can throw when it is moved.
+struct throwing_value_sender {
+    using sender_concept = lexec::sender_t;
+    using completion_signatures = lexec::completion_signatures<lexec::set_value_t(throwing_move)>;
+
+    value_attrs get_env() const noexcept { return attrs; }
+
+    template <class Rcvr>
+    auto connect(Rcvr rcvr) const noexcept {
+        return lexec::connect(lexec::just(throwing_move{}), std::move(rcvr));
+    }
+
+    value_attrs attrs;
+};
+
 } // namespace continues_on_test
 
 namespace {
 
 using continues_on_test::domain_scheduler;
+using continues_on_test::split_sender;
 using continues_on_test::start_probe_scheduler;
 using continues_on_test::test_domain;
+using continues_on_test::throwing_value_sender;
 using lexec::completion_signatures;
 using lexec::completion_signatures_of_t;
 using lexec::set_error_t;
@@ -132,6 +186,30 @@ using onto_probe = decltype(lexec::just() | lexec::continues_on(start_probe_sche
 static_assert(std::is_same_v<completion_signatures_of_t<onto_probe, lexec::prop<lexec::get_start_scheduler_t, run_loop_scheduler>>,
                              completion_signatures<set_value_t()>>);
 static_assert(std::is_same_v<completion_signatures_of_t<onto_probe, domain_env>, completion_signatures<set_value_t()>>);
+
+// After a same-thread destination, continues_on completes stopped where its predecessor
+// did, and, when the schedule can itself stop, wherever its predecessor completed: then,
+// with value and stopped completions on different schedulers, it cannot say where.
+template <class Sch>
+using split_then = decltype(std::declval<split_sender>() | lexec::continues_on(std::declval<Sch>()));
+template <class Tag, class Sndr, class Env>
+using completion_scheduler_in =
+    decltype(lexec::get_completion_scheduler<Tag>(std::declval<lexec::env_of_t<Sndr>>(), std::declval<Env>()));
+using stoppable_env = lexec::prop<lexec::get_stop_token_t, lexec::inplace_stop_token>;
+static_assert(std::is_same_v<completion_scheduler_in<set_stopped_t, split_then<lexec::inline_scheduler>, stoppable_env>,
+                             run_loop_scheduler>);
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_stopped_t>,
+                                      lexec::env_of_t<split_then<lexec::trampoline_scheduler>>, stoppable_env>);
+static_assert(std::is_same_v<completion_scheduler_in<set_stopped_t, split_then<lexec::trampoline_scheduler>, lexec::env<>>,
+                             run_loop_scheduler>);
+static_assert(std::is_same_v<completion_scheduler_in<set_value_t, split_then<lexec::trampoline_scheduler>, stoppable_env>,
+                             run_loop_scheduler>);
+
+#if LEXEC_HAS_EXCEPTIONS
+// It fails where a value arrived when storing the value throws.
+using throwing_value_inline = decltype(throwing_value_sender{} | lexec::continues_on(lexec::inline_scheduler{}));
+static_assert(std::is_same_v<completion_scheduler_in<set_error_t, throwing_value_inline, lexec::env<>>, run_loop_scheduler>);
+#endif
 
 } // namespace
 

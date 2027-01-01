@@ -232,11 +232,6 @@ struct starts_on_attrs {
     }
 };
 
-// starts_on completes with a value only from its child.
-template <class Sch, class Child>
-inline constexpr bool may_complete_with_v<set_value_t, starts_on_attrs<Sch, Child>> =
-    may_complete_with_v<set_value_t, typename starts_on_attrs<Sch, Child>::child_attrs>;
-
 // Completions do not depend on the environment the lowering happens in.
 struct starts_on_impls : default_impls {
     template <class Self, class... Env>
@@ -317,11 +312,17 @@ struct on_child_proxy {
         : child(other.child) {}
 
     template <class Self, class... Env>
-    static auto get_completion_signatures() -> completion_signatures_of_t<Child, Env...>;
+    static auto get_completion_signatures()
+        -> completion_signatures_of_t<std::conditional_t<std::is_lvalue_reference_v<Self>, Child const &, Child>, Env...>;
 
     template <class Rcvr>
     auto connect(Rcvr rcvr) && noexcept(noexcept(lexec::connect(std::declval<Child>(), std::declval<Rcvr>())))
         -> connect_result_t<Child, Rcvr>;
+
+    // A loop closure connects its child again as an lvalue for each iteration.
+    template <class Rcvr>
+    auto connect(Rcvr rcvr) const & noexcept(noexcept(lexec::connect(std::declval<Child const &>(), std::declval<Rcvr>())))
+        -> connect_result_t<Child const &, Rcvr>;
 
     constexpr env_of_t<Child const &> get_env() const noexcept { return lexec::get_env(*child); }
 
@@ -422,11 +423,6 @@ struct impls_for<on_t> : lowered_impls {
         return {std::addressof(data), std::addressof(child), detail::get_fwd_env(child)};
     }
 };
-
-// on(sch, sndr) completes with a value only from its child; the closure form, from its closure.
-template <class Data, class Child>
-inline constexpr bool may_complete_with_v<set_value_t, on_attrs<Data, Child>> =
-    not is_scheduler_v<Data> or may_complete_with_v<set_value_t, typename on_attrs<Data, Child>::child_attrs>;
 
 // Without a return scheduler the default transformation is unavailable.
 // The unlowered sender has no operation of its own.

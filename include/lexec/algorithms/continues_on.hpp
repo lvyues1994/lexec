@@ -52,54 +52,110 @@ struct sched_attrs {
     Sch sch;
 };
 
-// As far as attributes of a fixed type tell, whether a sender may complete with Tag.
-// Completion signatures are not computed: a sender may need queries of a receiver that
-// is not there yet.
-template <class Tag, class Attrs>
-inline constexpr bool may_complete_with_v = true;
+// After a same-thread destination, the schedule runs inline where the predecessor
+// completed, so continues_on completes where its predecessor did. Its value completions
+// come from the predecessor's, whose answers about them are passed on. An error or
+// stopped completion comes from the predecessor completing that way, from the schedule,
+// which is started after any of the predecessor's completions, completing that way, or,
+// for an error, from storing the predecessor's values. As for starts_on, such a channel
+// names a completion scheduler only when one of the predecessor's channels leads to it,
+// and its domain is the common one of all that do. Only those queries compute completion
+// signatures.
+template <class Sch, class Child>
+struct same_thread_attrs {
+    using pred_attrs = fwd_env_t<env_of_t<Child const &>>;
 
-template <class Tag, class... Tags>
-inline constexpr bool may_complete_with_v<Tag, inline_attrs<Tags...>> = is_one_of_v<Tag, Tags...>;
-
-template <class Tag, class Env>
-inline constexpr bool may_complete_with_v<Tag, fwd_env<Env>> = may_complete_with_v<Tag, remove_cvref_t<Env>>;
-
-// Whether the environment names a start scheduler that work started inline resolves to.
-template <class Env, class = void>
-inline constexpr bool has_concrete_start_v = false;
-
-template <class Env>
-inline constexpr bool has_concrete_start_v<Env, std::void_t<decltype(get_start_scheduler(std::declval<Env const &>()))>> =
-    not same_thread_scheduler_v<remove_cvref_t<decltype(get_start_scheduler(std::declval<Env const &>()))>>;
-
-// After a same-thread destination, the work goes on where the predecessor completed, so
-// the predecessor's answers are the ones that count. Sch is the last answer, only when
-// the predecessor does not say where it completes and the environment names no concrete
-// scheduler it started on, which Sch would resolve to: as a same-thread scheduler names
-// no agent of its own, Sch then stands for whichever agent the predecessor completed on,
-// as in the draft and stdexec. The conditions are checked in order, each only if the
-// previous holds, and none computes the predecessor's completion signatures.
-template <class Sch, class PredAttrs>
-struct same_thread_fallback {
-    template <class Env>
-    struct starts_nowhere_named : std::bool_constant<not has_concrete_start_v<Env>> {};
+    pred_attrs attrs;
 
     template <class Tag>
-    struct may_complete : std::bool_constant<may_complete_with_v<Tag, PredAttrs>> {};
+    using is_error_or_stopped = std::bool_constant<is_one_of_v<Tag, set_error_t, set_stopped_t>>;
+
+    // The predecessor's completion tags that lead to a completion with Tag.
+    template <class Tag, class Env>
+    struct sources {
+        using pred_completions = completion_signatures_of_t<Child, fwd_env_t<Env>>;
+        static constexpr bool schedule_completes_so =
+            count_signatures_v<Tag, completion_signatures_of_t<schedule_result_t<Sch &>, fwd_env_elsewhere<Env>>> != 0;
+        static constexpr bool storing_values_can_throw =
+            LEXEC_HAS_EXCEPTIONS and
+            not gather_signatures_t<set_value_t, pred_completions, is_nothrow_decay_copyable_t, all_of_t>::value;
+
+        template <class From>
+        static constexpr bool leads_here =
+            count_signatures_v<From, pred_completions> != 0 and
+            (std::is_same_v<From, Tag> or schedule_completes_so or
+             (std::is_same_v<From, set_value_t> and std::is_same_v<Tag, set_error_t> and storing_values_can_throw));
+
+        using type = concat_t<type_list<>, std::conditional_t<leads_here<set_value_t>, type_list<set_value_t>, type_list<>>,
+                              std::conditional_t<leads_here<set_error_t>, type_list<set_error_t>, type_list<>>,
+                              std::conditional_t<leads_here<set_stopped_t>, type_list<set_stopped_t>, type_list<>>>;
+    };
+
+    template <class Sources>
+    struct single_source {};
+
+    template <class From>
+    struct single_source<type_list<From>> {
+        using type = From;
+    };
 
     template <class Tag, class Env>
-    struct pred_is_silent
-        : std::bool_constant<not has_try_query_v<PredAttrs, get_completion_scheduler_t<Tag>, Env const &>> {};
+    using single_source_t = typename single_source<typename sources<Tag, Env const &>::type>::type;
+
+    template <class Tag, class Env>
+    using source_scheduler_t = completion_scheduler_result_t<single_source_t<Tag, Env>, pred_attrs, Env const &>;
+
+    // A channel that never completes has no domain.
+    template <class Sources, class Env>
+    struct sources_domain {};
+
+    template <class From, class... Froms, class Env>
+    struct sources_domain<type_list<From, Froms...>, Env> {
+        using type = known_domain_t<common_domain_t<typename completion_domain_or_unknown<pred_attrs, From, Env>::type,
+                                                    typename completion_domain_or_unknown<pred_attrs, Froms, Env>::type...>>;
+    };
+
+    template <class Tag, class Env>
+    using channel_domain_t = typename sources_domain<typename sources<Tag, Env>::type, Env>::type;
+
+    // Class templates, so that std::conjunction instantiates them only when needed.
+    template <class Tag, class Env>
+    struct channel_has_scheduler : std::bool_constant<is_detected_v<source_scheduler_t, Tag, Env>> {};
+
+    template <class Tag, class Env>
+    struct channel_has_domain : std::bool_constant<is_detected_v<channel_domain_t, Tag, Env>> {};
 
     template <class Tag, class Env,
-              std::enable_if_t<std::conjunction_v<std::bool_constant<is_one_of_v<Tag, set_value_t, set_stopped_t>>,
-                                                  starts_nowhere_named<Env>, may_complete<Tag>, pred_is_silent<Tag, Env>>,
-                               int> = 0>
-    constexpr Sch query(get_completion_scheduler_t<Tag>, Env const &) const noexcept {
-        return sch;
+              std::enable_if_t<std::conjunction_v<is_error_or_stopped<Tag>, channel_has_scheduler<Tag, Env>>, int> = 0>
+    constexpr auto query(get_completion_scheduler_t<Tag>, Env const &env) const noexcept -> source_scheduler_t<Tag, Env> {
+        return get_completion_scheduler<single_source_t<Tag, Env>>(attrs, env);
     }
 
-    Sch sch;
+    template <class Tag, class Env,
+              std::enable_if_t<std::conjunction_v<is_error_or_stopped<Tag>, channel_has_domain<Tag, Env>>, int> = 0>
+    constexpr auto query(get_completion_domain_t<Tag>, Env &&) const noexcept -> channel_domain_t<Tag, Env> {
+        return {};
+    }
+
+    // The predecessor is not asked where its own errors and stops happen.
+    template <class Query>
+    struct passed_on : std::true_type {};
+
+    template <class Tag>
+    struct passed_on<get_completion_scheduler_t<Tag>> : std::negation<is_error_or_stopped<Tag>> {};
+
+    template <class Tag>
+    struct passed_on<get_completion_domain_t<Tag>> : std::negation<is_error_or_stopped<Tag>> {};
+
+    template <class Query, class... Args>
+    struct relayed : std::bool_constant<can_relay_query_v<pred_attrs, Query, Args...>> {};
+
+    template <class Query, class... Args,
+              std::enable_if_t<std::conjunction_v<passed_on<Query>, relayed<Query, Args...>>, int> = 0>
+    constexpr decltype(auto) query(Query query_tag, Args &&...args) const
+        noexcept(noexcept(attrs.query(query_tag, static_cast<Args &&>(args)...))) {
+        return attrs.query(query_tag, static_cast<Args &&>(args)...);
+    }
 };
 
 // continues_on delivers its predecessor's errors only after the schedule, and the schedule
@@ -217,11 +273,7 @@ struct continues_on_impls : default_impls {
     template <class Sch, class Child>
     static constexpr auto get_attrs(Sch const &sch, Child const &child) noexcept {
         if constexpr (same_thread_scheduler_v<Sch>) {
-            // The schedule operation starts where the child completed, not
-            // where the enclosing continues_on operation was started.
-            using pred_attrs = fwd_env_t<env_of_t<Child const &>>;
-            return detail::join_env_with([&child] { return detail::get_fwd_env(child); },
-                                         [&sch] { return same_thread_fallback<Sch, pred_attrs>{sch}; });
+            return same_thread_attrs<Sch, Child>{detail::get_fwd_env(child)};
         } else {
             using pred_attrs = fwd_env_t<env_of_t<Child const &>>;
             return detail::join_env_with([&sch] { return sched_attrs<Sch>{sch}; }, [&child] {
