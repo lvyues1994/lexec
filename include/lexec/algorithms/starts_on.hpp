@@ -174,7 +174,8 @@ struct starts_on_attrs {
         auto const forwarded = detail::make_fwd_env(env);
         using let_env = let_env_t<set_value_t, schedule_attrs, Env const &>;
         let_env const local = detail::make_let_env<set_value_t>(lexec::get_env(schedule_sndr), forwarded);
-        return fn(attrs, child_env<Env const &>{env_ref<let_env>{std::addressof(local)}, forwarded});
+        return fn(attrs, child_env<Env const &>{env_ref<let_env>{std::addressof(local)},
+                                                detail::make_let_forwarded_env<let_env>(env)});
     }
 
     template <class Tag, class Env, class Fn>

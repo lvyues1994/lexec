@@ -192,8 +192,15 @@ TEST_CASE("bulk and on after when_all on a static_thread_pool run in the domain 
                                        }));
     CHECK(bulk.has_value());
     CHECK(seen.each_once());
-    auto const trip =
-        lexec::sync_wait(lexec::when_all(lexec::schedule(sch)) | lexec::let_value([sch] { return lexec::on(sch, lexec::just(1)); }));
+    // The sender let starts is not told where when_all completed, which when_all does not
+    // name (cplusplus/sender-receiver#378), so on, which returns there, has to be told.
+    auto const on_sch = [sch] { return lexec::on(sch, lexec::just(1)); };
+    static_assert(not lexec::is_sender_in_v<decltype(lexec::when_all(lexec::schedule(sch)) | lexec::let_value(on_sch)),
+                                            lexec::detail::sync_wait_env>);
+    auto const trip = lexec::sync_wait(lexec::when_all(lexec::schedule(sch)) | lexec::let_value([sch] {
+                                           return lexec::write_env(lexec::on(sch, lexec::just(1)),
+                                                                   lexec::prop{lexec::get_start_scheduler, sch});
+                                       }));
     REQUIRE(trip.has_value());
     CHECK(std::get<0>(*trip) == 1);
 }

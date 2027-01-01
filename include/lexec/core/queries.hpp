@@ -106,6 +106,30 @@ struct hide_sched_env {
     }
 };
 
+// The receiver's forwarded environment for an operation that is not started where the
+// receiver's is: its start scheduler and its domain would say where, so they do not show
+// through (cplusplus/sender-receiver#378). Its current scheduler still does, as under
+// SCHED-ENV. It holds the forwarded environment as fwd_env does.
+template <class Env>
+struct fwd_env_elsewhere {
+    fwd_env_t<Env> base;
+
+    template <class Query, class... Args,
+              std::enable_if_t<not is_one_of_v<Query, get_start_scheduler_t, get_domain_t> and
+                                   can_relay_query_v<fwd_env_t<Env>, Query, Args...>,
+                               int> = 0>
+    constexpr decltype(auto) query(Query query_tag, Args &&...args) const
+        noexcept(noexcept(base.query(query_tag, static_cast<Args &&>(args)...))) {
+        return base.query(query_tag, static_cast<Args &&>(args)...);
+    }
+};
+
+// Passing get_env's prvalue through an Env && parameter would materialize it and require a move.
+template <class T>
+constexpr fwd_env_elsewhere<env_of_t<T>> get_fwd_env_elsewhere(T const &obj) noexcept {
+    return {fwd_env_t<env_of_t<T>>{lexec::get_env(obj)}};
+}
+
 template <class Sch, class... Envs>
 constexpr auto recurse_completion_scheduler(Sch const &sch, Envs const &...envs) noexcept;
 

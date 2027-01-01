@@ -159,6 +159,8 @@ struct continues_on_state;
 
 // Receives the completion of schedule(sch), after which the stored results are replayed.
 // Naming Sndr and Rcvr, not the state type, keeps the receiver type from repeating Rcvr.
+// schedule(sch) is started where the predecessor completed, so its environment does not
+// say it is started where continues_on was (cplusplus/sender-receiver#378).
 template <class Sndr, class Rcvr>
 struct continues_on_receiver {
     using receiver_concept = receiver_t;
@@ -172,7 +174,7 @@ struct continues_on_receiver {
 
     void set_stopped() && noexcept { lexec::set_stopped(static_cast<Rcvr &&>(*state->rcvr)); }
 
-    fwd_env_t<env_of_t<Rcvr>> get_env() const noexcept { return detail::get_fwd_env(*state->rcvr); }
+    fwd_env_elsewhere<env_of_t<Rcvr>> get_env() const noexcept { return detail::get_fwd_env_elsewhere(*state->rcvr); }
 
     continues_on_state<Sndr, Rcvr> *state;
 };
@@ -209,7 +211,8 @@ struct continues_on_state {
 struct continues_on_impls : default_impls {
     template <class Self, class... Env>
     using completions =
-        typename continues_on_completions<data_of_t<Self>, child_completions_t<Self, 0, Env...>, fwd_env_t<Env>...>::type;
+        typename continues_on_completions<data_of_t<Self>, child_completions_t<Self, 0, Env...>,
+                                          fwd_env_elsewhere<Env>...>::type;
 
     template <class Sch, class Child>
     static constexpr auto get_attrs(Sch const &sch, Child const &child) noexcept {

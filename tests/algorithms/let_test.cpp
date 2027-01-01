@@ -11,8 +11,39 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
+
+namespace let_test {
+
+// Outside the anonymous namespace: the environments that name these domains are used by
+// functions that are declared only.
+struct outer_domain {};
+struct predecessor_domain {};
+
+struct predecessor_domain_attrs {
+    predecessor_domain query(lexec::get_completion_domain_t<lexec::set_value_t>) const noexcept { return {}; }
+};
+
+// Names where it completes only by domain.
+struct domain_only_sender {
+    using sender_concept = lexec::sender_t;
+    using completion_signatures = lexec::completion_signatures<lexec::set_value_t()>;
+
+    predecessor_domain_attrs get_env() const noexcept { return {}; }
+
+    template <class Rcvr>
+    auto connect(Rcvr rcvr) const noexcept {
+        return lexec::connect(lexec::just(), std::move(rcvr));
+    }
+};
+
+} // namespace let_test
 
 namespace {
+
+using let_test::domain_only_sender;
+using let_test::outer_domain;
+using let_test::predecessor_domain;
 
 using lexec::completion_signatures;
 using lexec::completion_signatures_of_t;
@@ -46,6 +77,32 @@ static_assert(
 
 // A second sender that reads the environment makes the let dependent.
 static_assert(lexec::is_dependent_sender_v<decltype(lexec::just() | lexec::let_value(read_scheduler))>);
+
+// The sender let starts is started where the predecessor completed. Unless the predecessor
+// names that scheduler, the receiver's start scheduler and domain, which would say
+// otherwise, do not show through. Its current scheduler does
+// (cplusplus/sender-receiver#378).
+[[maybe_unused]] auto const read_start_scheduler = [](auto &&...) noexcept {
+    return lexec::read_env(lexec::get_start_scheduler);
+};
+[[maybe_unused]] auto const read_current_scheduler = [](auto &&...) noexcept {
+    return lexec::read_env(lexec::get_scheduler);
+};
+[[maybe_unused]] auto const read_domain = [](auto &&...) noexcept { return lexec::read_env(lexec::get_domain); };
+
+using start_env =
+    lexec::env<lexec::prop<lexec::get_start_scheduler_t, lexec::inline_scheduler>, lexec::prop<lexec::get_scheduler_t, lexec::inline_scheduler>>;
+static_assert(not lexec::is_sender_in_v<decltype(lexec_test::value_or_stopped_sender{} | lexec::let_value(read_start_scheduler)),
+                                        start_env>);
+static_assert(lexec::is_sender_in_v<decltype(lexec_test::value_or_stopped_sender{} | lexec::let_value(read_current_scheduler)),
+                                    start_env>);
+
+using domain_env = lexec::prop<lexec::get_domain_t, outer_domain>;
+template <class Pred>
+using domain_read_after = completion_signatures_of_t<decltype(std::declval<Pred>() | lexec::let_value(read_domain)), domain_env>;
+static_assert(std::is_same_v<domain_read_after<domain_only_sender>, completion_signatures<set_value_t(predecessor_domain)>>);
+static_assert(std::is_same_v<domain_read_after<lexec_test::value_or_stopped_sender>,
+                             completion_signatures<set_value_t(lexec::default_domain), set_stopped_t()>>);
 
 #if LEXEC_HAS_EXCEPTIONS
 static_assert(std::is_same_v<completion_signatures_of_t<decltype(lexec::just(1) | lexec::let_value(throwing_double))>,

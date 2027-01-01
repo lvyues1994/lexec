@@ -65,9 +65,35 @@ constexpr auto make_let_env([[maybe_unused]] Attrs const &attrs, [[maybe_unused]
 template <class SetTag, class Attrs, class... Env>
 using let_env_t = decltype(make_let_env<SetTag>(std::declval<Attrs const &>(), std::declval<fwd_env_t<Env> const &>()...));
 
-// The second sender's environment: let-env, then the receiver's forwarding queries.
+// The second sender's environment: let-env, then the receiver's forwarding queries. Unless
+// let-env names the scheduler the second sender starts on, the receiver's start scheduler
+// and domain do not show through: the second sender is started where the predecessor
+// completed, not where the let operation was (cplusplus/sender-receiver#378).
+template <class LetEnv, class Env>
+using let_forwarded_env_t =
+    std::conditional_t<has_query_v<LetEnv const &, get_start_scheduler_t>, fwd_env_t<Env>, fwd_env_elsewhere<Env>>;
+
 template <class LetEnv, class... Env>
-using let_second_env_t = env<env_ref<LetEnv>, fwd_env_t<Env>...>;
+using let_second_env_t = env<env_ref<LetEnv>, let_forwarded_env_t<LetEnv, Env>...>;
+
+template <class LetEnv, class T>
+constexpr let_forwarded_env_t<LetEnv, env_of_t<T>> get_let_forwarded_env(T const &rcvr) noexcept {
+    if constexpr (has_query_v<LetEnv const &, get_start_scheduler_t>) {
+        return detail::get_fwd_env(rcvr);
+    } else {
+        return detail::get_fwd_env_elsewhere(rcvr);
+    }
+}
+
+// The same for an environment a query is asked with, which is borrowed.
+template <class LetEnv, class Env>
+constexpr let_forwarded_env_t<LetEnv, Env const &> make_let_forwarded_env(Env const &rcvr_env) noexcept {
+    if constexpr (has_query_v<LetEnv const &, get_start_scheduler_t>) {
+        return detail::make_fwd_env(rcvr_env);
+    } else {
+        return {detail::make_fwd_env(rcvr_env)};
+    }
+}
 
 template <class Fn, class Env2, class... Vs>
 struct let_bind_traits {
@@ -215,7 +241,8 @@ struct let_receiver {
     void set_stopped() && noexcept { lexec::set_stopped(static_cast<Rcvr &&>(*rcvr)); }
 
     env_type get_env() const noexcept {
-        return detail::join_fwd_env([this] { return env_ref<LetEnv>{let_env}; }, *rcvr);
+        return detail::join_env_with([this] { return env_ref<LetEnv>{let_env}; },
+                                     [this] { return detail::get_let_forwarded_env<LetEnv>(*rcvr); });
     }
 
     Rcvr *rcvr;

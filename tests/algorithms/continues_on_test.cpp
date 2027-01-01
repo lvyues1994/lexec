@@ -27,11 +27,43 @@ struct domain_scheduler {
     friend bool operator!=(domain_scheduler, domain_scheduler) noexcept { return false; }
 };
 
+// Its schedule sender would also fail if its environment named a start scheduler or a
+// domain other than default_domain.
+struct start_probe_scheduler {
+    using scheduler_concept = lexec::scheduler_t;
+
+    struct sender {
+        using sender_concept = lexec::sender_t;
+
+        template <class Self, class... Env>
+        static auto get_completion_signatures() {
+            if constexpr (((std::is_invocable_v<lexec::get_start_scheduler_t, Env const &> or
+                            not std::is_same_v<decltype(lexec::get_domain(std::declval<Env const &>())),
+                                               lexec::default_domain>) or
+                           ...)) {
+                return lexec::completion_signatures<lexec::set_value_t(), lexec::set_error_t(int)>{};
+            } else {
+                return lexec::completion_signatures<lexec::set_value_t()>{};
+            }
+        }
+
+        template <class Rcvr>
+        auto connect(Rcvr rcvr) const noexcept {
+            return lexec::connect(lexec::just(), std::move(rcvr));
+        }
+    };
+
+    sender schedule() const noexcept { return {}; }
+    friend bool operator==(start_probe_scheduler, start_probe_scheduler) noexcept { return true; }
+    friend bool operator!=(start_probe_scheduler, start_probe_scheduler) noexcept { return false; }
+};
+
 } // namespace continues_on_test
 
 namespace {
 
 using continues_on_test::domain_scheduler;
+using continues_on_test::start_probe_scheduler;
 using continues_on_test::test_domain;
 using lexec::completion_signatures;
 using lexec::completion_signatures_of_t;
@@ -93,6 +125,13 @@ static_assert(not std::is_invocable_v<lexec::get_completion_domain_t<set_error_t
 using unknown_then_inline = decltype(lexec_test::value_or_stopped_sender{} | lexec::continues_on(lexec::inline_scheduler{}));
 static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_value_t>, lexec::env_of_t<unknown_then_inline>,
                                       lexec::prop<lexec::get_start_scheduler_t, run_loop_scheduler>>);
+
+// schedule(sch) is started where the predecessor completed, so its environment names
+// neither the start scheduler nor the domain of the receiver (cplusplus/sender-receiver#378).
+using onto_probe = decltype(lexec::just() | lexec::continues_on(start_probe_scheduler{}));
+static_assert(std::is_same_v<completion_signatures_of_t<onto_probe, lexec::prop<lexec::get_start_scheduler_t, run_loop_scheduler>>,
+                             completion_signatures<set_value_t()>>);
+static_assert(std::is_same_v<completion_signatures_of_t<onto_probe, domain_env>, completion_signatures<set_value_t()>>);
 
 } // namespace
 
