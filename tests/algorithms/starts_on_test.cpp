@@ -101,8 +101,9 @@ struct borrowed_query {
 using borrowed_trip = decltype(lexec::on(lexec::inline_scheduler{}, lexec::read_env(borrowed_query{})));
 static_assert(lexec::is_sender_in_v<with_closure<borrowed_trip>, pinned_env const &>);
 
-// starts_on's initial schedule also supplies a scheduler without an ambient one.
-using inline_launch = decltype(lexec::starts_on(lexec::inline_scheduler{}, lexec::read_env(lexec::get_scheduler)));
+// starts_on's initial schedule also supplies a start scheduler without an ambient one.
+using inline_launch =
+    decltype(lexec::starts_on(lexec::inline_scheduler{}, lexec::read_env(lexec::get_start_scheduler)));
 static_assert(lexec::is_sender_in_v<inline_launch, lexec::env<>>);
 
 template <class Tag, class Sndr, class Env>
@@ -186,15 +187,20 @@ static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_valu
                                       start_only>);
 static_assert(std::is_same_v<completion_domain_in<set_value_t, throwing_copy_return, start_only>, lexec::default_domain>);
 
-TEST_CASE("starts_on starts the sender on the scheduler, which it sees as current") {
+TEST_CASE("starts_on starts the sender on the scheduler, which it sees as its start scheduler only") {
     auto other = lexec_test::loop_thread{};
     auto const result = lexec::sync_wait(lexec::starts_on(
-        other.scheduler(), lexec::read_env(lexec::get_scheduler) | lexec::then([](auto scheduler) noexcept {
-                               return std::pair{scheduler, std::this_thread::get_id()};
-                           })));
-    auto const sees_other = std::get<0>(*result).first == other.scheduler();
-    auto const runs_on_other = std::get<0>(*result).second == other.id();
-    CHECK(sees_other);
+        other.scheduler(),
+        lexec::when_all(lexec::read_env(lexec::get_start_scheduler), lexec::read_env(lexec::get_scheduler)) |
+            lexec::then([](auto start_sch, auto current_sch) noexcept {
+                return std::tuple{start_sch, current_sch, std::this_thread::get_id()};
+            })));
+    auto const [start_sch, current_sch, ran_on] = std::get<0>(*result);
+    auto const starts_on_other = start_sch == other.scheduler();
+    auto const current_is_the_receivers = current_sch != other.scheduler();
+    auto const runs_on_other = ran_on == other.id();
+    CHECK(starts_on_other);
+    CHECK(current_is_the_receivers);
     CHECK(runs_on_other);
 }
 

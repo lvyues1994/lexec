@@ -105,7 +105,9 @@ TEST_CASE("the second sender starts on the scheduler where the predecessor compl
     auto other = lexec::run_loop{};
     auto driver = std::thread{[&other] { other.run(); }};
     auto const other_scheduler = other.get_scheduler();
-    auto const result = lexec::sync_wait(lexec::schedule(other_scheduler) | lexec::let_value(read_scheduler));
+    auto const result = lexec::sync_wait(lexec::schedule(other_scheduler) | lexec::let_value([]() noexcept {
+                                             return lexec::read_env(lexec::get_start_scheduler);
+                                         }));
     other.finish();
     driver.join();
     REQUIRE(result.has_value());

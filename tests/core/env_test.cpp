@@ -179,7 +179,7 @@ TEST_CASE("then borrows its env") {
 TEST_CASE("let keeps the env category") {
     auto const check = [](auto source) {
         auto const sndr = scheduled_just<decltype(source())>{} | lexec::let_value([]() noexcept {
-            return lexec::when_all(lexec::read_env(lexec::get_scheduler), lexec::read_env(forwarded_query_t{})) |
+            return lexec::when_all(lexec::read_env(lexec::get_start_scheduler), lexec::read_env(forwarded_query_t{})) |
                    lexec::then([](lexec::inline_scheduler, int const v) noexcept { return v; });
         });
         CHECK(run(sndr, source) == 42);
