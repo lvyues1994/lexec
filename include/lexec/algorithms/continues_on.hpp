@@ -31,23 +31,18 @@ namespace detail {
 template <class Sch>
 inline constexpr bool same_thread_scheduler_v = is_one_of_v<Sch, inline_scheduler, trampoline_scheduler>;
 
-// An explicit destination overrides the predecessor even when queried
-// with an environment. A same-thread scheduler is only a last fallback,
-// after the predecessor's answers both with and without the environment,
-// and its domain then follows from the scheduler that answers.
+// SCHED-ATTRS: attributes of a sender that completes on Sch. The completion scheduler
+// is answered with or without the receiver's environment, so that joined behind these
+// attributes, a predecessor's answer for that environment cannot take precedence.
 template <class Sch>
 struct sched_attrs {
-    template <class Tag, class... Env,
-              std::enable_if_t<is_one_of_v<Tag, set_value_t, set_stopped_t> and
-                                   (not same_thread_scheduler_v<Sch> or sizeof...(Env) == 0),
-                               int> = 0>
+    template <class Tag, class... Env, std::enable_if_t<is_one_of_v<Tag, set_value_t, set_stopped_t>, int> = 0>
     constexpr Sch query(get_completion_scheduler_t<Tag>, Env const &...) const noexcept {
         return sch;
     }
 
     template <class Tag, class... Env,
               std::enable_if_t<is_one_of_v<Tag, void, set_value_t, set_stopped_t> and
-                                   (not same_thread_scheduler_v<Sch> or sizeof...(Env) == 0) and
                                    std::is_invocable_v<get_completion_domain_t<set_value_t>, Sch const &, Env const &...>,
                                int> = 0>
     constexpr auto query(get_completion_domain_t<Tag>, Env const &...env) const noexcept {
@@ -55,6 +50,78 @@ struct sched_attrs {
     }
 
     Sch sch;
+};
+
+// As far as attributes of a fixed type tell, whether a sender may complete with Tag.
+// Completion signatures are not computed: a sender may need queries of a receiver that
+// is not there yet.
+template <class Tag, class Attrs>
+inline constexpr bool may_complete_with_v = true;
+
+template <class Tag, class... Tags>
+inline constexpr bool may_complete_with_v<Tag, inline_attrs<Tags...>> = is_one_of_v<Tag, Tags...>;
+
+template <class Tag, class Env>
+inline constexpr bool may_complete_with_v<Tag, fwd_env<Env>> = may_complete_with_v<Tag, remove_cvref_t<Env>>;
+
+// Whether the environment names a start scheduler that work started inline resolves to.
+template <class Env, class = void>
+inline constexpr bool has_concrete_start_v = false;
+
+template <class Env>
+inline constexpr bool has_concrete_start_v<Env, std::void_t<decltype(get_start_scheduler(std::declval<Env const &>()))>> =
+    not same_thread_scheduler_v<remove_cvref_t<decltype(get_start_scheduler(std::declval<Env const &>()))>>;
+
+// After a same-thread destination, the work goes on where the predecessor completed, so
+// the predecessor's answers are the ones that count. Sch is the last answer, only when
+// the predecessor does not say where it completes and the environment names no concrete
+// scheduler it started on, which Sch would resolve to: as a same-thread scheduler names
+// no agent of its own, Sch then stands for whichever agent the predecessor completed on,
+// as in the draft and stdexec. The conditions are checked in order, each only if the
+// previous holds, and none computes the predecessor's completion signatures.
+template <class Sch, class PredAttrs>
+struct same_thread_fallback {
+    template <class Env>
+    struct starts_nowhere_named : std::bool_constant<not has_concrete_start_v<Env>> {};
+
+    template <class Tag>
+    struct may_complete : std::bool_constant<may_complete_with_v<Tag, PredAttrs>> {};
+
+    template <class Tag, class Env>
+    struct pred_is_silent
+        : std::bool_constant<not has_try_query_v<PredAttrs, get_completion_scheduler_t<Tag>, Env const &>> {};
+
+    template <class Tag, class Env,
+              std::enable_if_t<std::conjunction_v<std::bool_constant<is_one_of_v<Tag, set_value_t, set_stopped_t>>,
+                                                  starts_nowhere_named<Env>, may_complete<Tag>, pred_is_silent<Tag, Env>>,
+                               int> = 0>
+    constexpr Sch query(get_completion_scheduler_t<Tag>, Env const &) const noexcept {
+        return sch;
+    }
+
+    Sch sch;
+};
+
+// continues_on delivers its predecessor's errors only after the schedule, and the schedule
+// can fail on an agent nothing names, so where the predecessor raised its errors says
+// nothing about where continues_on's happen. The predecessor is not even asked.
+template <class Attrs>
+struct without_error_location {
+    Attrs attrs;
+
+    template <class Query>
+    struct kept : std::bool_constant<not is_one_of_v<Query, get_completion_scheduler_t<set_error_t>,
+                                                     get_completion_domain_t<set_error_t>>> {};
+
+    template <class Query, class... Args>
+    struct relayed : std::bool_constant<can_relay_query_v<Attrs, Query, Args...>> {};
+
+    template <class Query, class... Args,
+              std::enable_if_t<std::conjunction_v<kept<Query>, relayed<Query, Args...>>, int> = 0>
+    constexpr decltype(auto) query(Query query_tag, Args &&...args) const
+        noexcept(noexcept(attrs.query(query_tag, static_cast<Args &&>(args)...))) {
+        return attrs.query(query_tag, static_cast<Args &&>(args)...);
+    }
 };
 
 template <class Sig>
@@ -149,10 +216,14 @@ struct continues_on_impls : default_impls {
         if constexpr (same_thread_scheduler_v<Sch>) {
             // The schedule operation starts where the child completed, not
             // where the enclosing continues_on operation was started.
+            using pred_attrs = fwd_env_t<env_of_t<Child const &>>;
             return detail::join_env_with([&child] { return detail::get_fwd_env(child); },
-                                         [&sch] { return sched_attrs<Sch>{sch}; });
+                                         [&sch] { return same_thread_fallback<Sch, pred_attrs>{sch}; });
         } else {
-            return detail::join_fwd_env([&sch] { return sched_attrs<Sch>{sch}; }, child);
+            using pred_attrs = fwd_env_t<env_of_t<Child const &>>;
+            return detail::join_env_with([&sch] { return sched_attrs<Sch>{sch}; }, [&child] {
+                return without_error_location<pred_attrs>{detail::get_fwd_env(child)};
+            });
         }
     }
 

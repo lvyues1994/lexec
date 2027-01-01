@@ -231,6 +231,11 @@ struct starts_on_attrs {
     }
 };
 
+// starts_on completes with a value only from its child.
+template <class Sch, class Child>
+inline constexpr bool may_complete_with_v<set_value_t, starts_on_attrs<Sch, Child>> =
+    may_complete_with_v<set_value_t, typename starts_on_attrs<Sch, Child>::child_attrs>;
+
 // Completions do not depend on the environment the lowering happens in.
 struct starts_on_impls : default_impls {
     template <class Self, class... Env>
@@ -272,57 +277,120 @@ inline constexpr starts_on_t starts_on{};
 
 namespace detail {
 
-template <class Sndr, class Env>
+template <class Data, class Child, class Env>
 constexpr bool can_lower_on() noexcept {
-    if constexpr (is_scheduler_v<data_of_t<Sndr>>) {
+    if constexpr (is_scheduler_v<remove_cvref_t<Data>>) {
         return std::is_invocable_v<get_start_scheduler_t, Env const &>;
     } else {
-        return std::is_invocable_v<get_completion_scheduler_t<set_value_t>, env_of_t<child_of_t<Sndr, 0>>, Env const &>;
+        return std::is_invocable_v<get_completion_scheduler_t<set_value_t>, env_of_t<Child>, Env const &>;
     }
 }
 
-template <class Sndr, class Env, std::enable_if_t<can_lower_on<Sndr, Env>(), int> = 0>
-constexpr auto lower_on(Sndr &&sndr, Env const &env) {
-    auto &&child = detail::get<0>(static_cast<Sndr &&>(sndr).children);
-    using child_ref = decltype(child);
-    if constexpr (is_scheduler_v<data_of_t<Sndr>>) {
+// Lowers on from its data and child, so that it can also be lowered with a stand-in for
+// the child.
+template <class Data, class Child, class Env, std::enable_if_t<can_lower_on<Data, Child, Env>(), int> = 0>
+constexpr auto lower_on(Data &&data, Child &&child, Env const &env) {
+    if constexpr (is_scheduler_v<remove_cvref_t<Data>>) {
         auto orig = get_start_scheduler(env);
-        return continues_on(starts_on(static_cast<Sndr &&>(sndr).data, static_cast<child_ref>(child)), std::move(orig));
+        return continues_on(starts_on(static_cast<Data &&>(data), static_cast<Child &&>(child)), std::move(orig));
     } else {
-        auto &&data = static_cast<Sndr &&>(sndr).data;
-        using data_ref = decltype(data);
         auto const orig = get_completion_scheduler<set_value_t>(lexec::get_env(child), env);
-        return continues_on(static_cast<data_ref>(data).closure(continues_on(static_cast<child_ref>(child), data.sch)),
+        return continues_on(static_cast<Data &&>(data).closure(continues_on(static_cast<Child &&>(child), data.sch)),
                             orig);
     }
 }
 
-// Only use fixed channel information here. Computing a child's signatures
-// (e.g. let_value's) can instantiate connect without the receiver's queries.
-template <class Info>
-inline constexpr bool on_may_send_value_v = true;
+// Stands in for on's child when on is lowered to answer a query about its completions:
+// it has the child's completions, attributes and exception specifications, without a
+// copy of the child. It is never connected.
+template <class Child>
+struct on_child_proxy {
+    using sender_concept = sender_t;
 
-template <class... Tags>
-inline constexpr bool on_may_send_value_v<inline_attrs<Tags...>> = is_one_of_v<set_value_t, Tags...>;
+    constexpr explicit on_child_proxy(Child const &child_) noexcept : child(std::addressof(child_)) {}
+    constexpr on_child_proxy(on_child_proxy &&other) noexcept(std::is_nothrow_move_constructible_v<Child>)
+        : child(other.child) {}
 
-template <class... Sigs>
-inline constexpr bool on_may_send_value_v<completion_signatures<Sigs...>> =
-    count_signatures_v<set_value_t, completion_signatures<Sigs...>> != 0;
+    template <class Self, class... Env>
+    static auto get_completion_signatures() -> completion_signatures_of_t<Child, Env...>;
 
-// An enclosing closure asks before lowering its child. The two-argument on
-// completes back at its start, not where its own child completed.
-template <class Attrs>
-struct round_trip_attrs {
-    using value_scheduler = get_completion_scheduler_t<set_value_t>;
+    template <class Rcvr>
+    auto connect(Rcvr rcvr) && noexcept(noexcept(lexec::connect(std::declval<Child>(), std::declval<Rcvr>())))
+        -> connect_result_t<Child, Rcvr>;
 
-    Attrs attrs;
+    constexpr env_of_t<Child const &> get_env() const noexcept { return lexec::get_env(*child); }
+
+    Child const *child;
+};
+
+// on is lowered before it is connected, so what it reports about its completions is what
+// the sender it is lowered to would report in the same environment (as in stdexec). Its
+// other queries are its child's. A return to a scheduler that is not a same-thread one
+// answers for itself, as continues_on's does: the closure form then needs no copy of its
+// closure, which can be move-only.
+template <class Data, class Child>
+struct on_attrs {
+    using child_attrs = fwd_env_t<env_of_t<Child const &>>;
+
+    Data const *data;
+    Child const *child;
+    child_attrs attrs;
 
     template <class Env>
-    constexpr auto query(value_scheduler, Env const &env) const noexcept -> decltype(get_start_scheduler(env)) {
-        return get_start_scheduler(env);
+    using lowered_attrs_t = env_of_t<decltype(detail::lower_on(
+        std::declval<Data const &>(), std::declval<on_child_proxy<Child>>(), std::declval<Env const &>()))>;
+
+    // The scheduler the closure form returns to.
+    template <class Env>
+    using return_scheduler_t = completion_scheduler_result_t<set_value_t, child_attrs, Env const &>;
+
+    template <class Query, class Env, class = void>
+    struct return_answers : std::false_type {};
+
+    template <class Query, class Env>
+    struct return_answers<Query, Env, std::void_t<return_scheduler_t<Env>>>
+        : std::bool_constant<not same_thread_scheduler_v<return_scheduler_t<Env>> and
+                             has_try_query_v<sched_attrs<return_scheduler_t<Env>>, Query, Env const &>> {};
+
+    // Only the closure form returns to where its child completed.
+    template <class Query, class Env>
+    struct answered_by_return : std::conditional_t<is_scheduler_v<Data>, std::false_type, return_answers<Query, Env>> {};
+
+    template <class Query, class Env, class = void>
+    struct lowering_answers : std::false_type {};
+
+    template <class Query, class Env>
+    struct lowering_answers<Query, Env, std::void_t<lowered_attrs_t<Env>>>
+        : std::bool_constant<has_try_query_v<lowered_attrs_t<Env>, Query, Env const &>> {};
+
+    // Lowering the closure form here copies the closure.
+    template <class Query, class Env>
+    struct answered_by_lowering
+        : std::conditional_t<std::is_copy_constructible_v<Data>, lowering_answers<Query, Env>, std::false_type> {};
+
+    template <class Query, class Env>
+    using answers = std::conjunction<std::bool_constant<is_completion_query_v<Query>>,
+                                     std::disjunction<answered_by_return<Query, Env>, answered_by_lowering<Query, Env>>>;
+
+    // Domains are only computed, so nothing is lowered to answer for them.
+    template <class Query, class Env, std::enable_if_t<answers<Query, Env>::value, int> = 0>
+    constexpr auto query(Query, Env const &env) const noexcept {
+        if constexpr (answered_by_return<Query, Env>::value) {
+            using return_attrs = sched_attrs<return_scheduler_t<Env>>;
+            if constexpr (is_completion_domain_query_v<Query>) {
+                return try_query_result_t<Query, return_attrs, Env const &>{};
+            } else {
+                return try_query<Query>(return_attrs{get_completion_scheduler<set_value_t>(attrs, env)}, env);
+            }
+        } else if constexpr (is_completion_domain_query_v<Query>) {
+            return try_query_result_t<Query, lowered_attrs_t<Env>, Env const &>{};
+        } else {
+            auto const lowered = detail::lower_on(*data, on_child_proxy<Child>{*child}, env);
+            return try_query<Query>(lexec::get_env(lowered), env);
+        }
     }
 
-    template <class Query, class... Args, std::enable_if_t<not std::is_same_v<Query, value_scheduler>, int> = 0>
+    template <class Query, class... Args, std::enable_if_t<not is_completion_query_v<Query>, int> = 0>
     constexpr auto query(Query q, Args &&...args) const noexcept(noexcept(attrs.query(q, static_cast<Args &&>(args)...)))
         -> decltype(attrs.query(q, static_cast<Args &&>(args)...)) {
         return attrs.query(q, static_cast<Args &&>(args)...);
@@ -332,16 +400,15 @@ struct round_trip_attrs {
 template <>
 struct impls_for<on_t> : lowered_impls {
     template <class Data, class Child>
-    static constexpr auto get_attrs(Data const &, Child const &child) noexcept {
-        using attrs = env_of_t<Child const &>;
-        using info = detected_or_t<remove_cvref_t<attrs>, completions_typedef_t, Child>;
-        if constexpr (is_scheduler_v<Data> and on_may_send_value_v<info>) {
-            return round_trip_attrs<fwd_env_t<attrs>>{detail::get_fwd_env(child)};
-        } else {
-            return detail::get_fwd_env(child);
-        }
+    static constexpr auto get_attrs(Data const &data, Child const &child) noexcept -> on_attrs<Data, Child> {
+        return {std::addressof(data), std::addressof(child), detail::get_fwd_env(child)};
     }
 };
+
+// on(sch, sndr) completes with a value only from its child; the closure form, from its closure.
+template <class Data, class Child>
+inline constexpr bool may_complete_with_v<set_value_t, on_attrs<Data, Child>> =
+    not is_scheduler_v<Data> or may_complete_with_v<set_value_t, typename on_attrs<Data, Child>::child_attrs>;
 
 // Without a return scheduler the default transformation is unavailable.
 // The unlowered sender has no operation of its own.
@@ -377,8 +444,9 @@ struct on_t {
 
     template <class Sndr, class Env>
     constexpr auto transform_sender(set_value_t, Sndr &&sndr, Env const &env) const
-        -> decltype(detail::lower_on(std::declval<Sndr>(), env)) {
-        return detail::lower_on(static_cast<Sndr &&>(sndr), env);
+        -> decltype(detail::lower_on(std::declval<Sndr>().data, detail::get<0>(std::declval<Sndr>().children), env)) {
+        return detail::lower_on(static_cast<Sndr &&>(sndr).data, detail::get<0>(static_cast<Sndr &&>(sndr).children),
+                                env);
     }
 };
 
