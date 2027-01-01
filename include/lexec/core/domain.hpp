@@ -220,6 +220,15 @@ inline constexpr get_completion_domain_t<Tag> get_completion_domain{};
 
 namespace detail {
 
+template <class Query>
+inline constexpr bool is_completion_query_v = false;
+
+template <class Tag>
+inline constexpr bool is_completion_query_v<get_completion_scheduler_t<Tag>> = true;
+
+template <class Tag>
+inline constexpr bool is_completion_query_v<get_completion_domain_t<Tag>> = true;
+
 // COMPL-DOMAIN: where a sender with these attributes completes with Tag, or, when its
 // attributes cannot tell, no information.
 template <class Attrs, class Tag, class Env, bool = std::is_invocable_v<get_completion_domain_t<Tag>, Attrs, Env>>

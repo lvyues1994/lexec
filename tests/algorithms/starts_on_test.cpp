@@ -74,6 +74,39 @@ static_assert(lexec::is_sender_in_v<with_closure<borrowed_trip>, pinned_env cons
 using inline_launch = decltype(lexec::starts_on(lexec::inline_scheduler{}, lexec::read_env(lexec::get_scheduler)));
 static_assert(lexec::is_sender_in_v<inline_launch, lexec::env<>>);
 
+template <class Tag, class Sndr, class Env>
+using completion_scheduler_in = decltype(lexec::get_completion_scheduler<Tag>(std::declval<lexec::env_of_t<Sndr>>(),
+                                                                              std::declval<Env>()));
+
+template <class Tag, class Sndr, class Env>
+using completion_domain_in = decltype(lexec::get_completion_domain<Tag>(std::declval<lexec::env_of_t<Sndr>>(),
+                                                                        std::declval<Env>()));
+
+// starts_on's child completes in the environment it is started in. A domain named further
+// out does not show through next to the scheduler it starts on, so the completion domain
+// is that scheduler's, as its completion scheduler is.
+struct outer_domain {};
+using outer_env = lexec::env<lexec::prop<lexec::get_domain_t, outer_domain>, start_only>;
+using pool_scheduler = lexec::detail::pool_scheduler;
+using pool_start = decltype(lexec::starts_on(std::declval<pool_scheduler>(), lexec::just()));
+static_assert(std::is_same_v<completion_scheduler_in<set_value_t, pool_start, outer_env>, pool_scheduler>);
+static_assert(std::is_same_v<completion_domain_in<set_value_t, pool_start, outer_env>, lexec::detail::pool_domain>);
+static_assert(std::is_same_v<completion_domain_in<void, pool_start, outer_env>, lexec::detail::pool_domain>);
+
+// Stopped and error completions come from the child, in that environment, and from the
+// schedule. Only a channel with one source names a completion scheduler.
+using run_loop_scheduler = lexec::detail::run_loop_scheduler;
+using value_start = decltype(lexec::starts_on(std::declval<run_loop_scheduler>(), lexec::just(1)));
+static_assert(std::is_same_v<completion_scheduler_in<lexec::set_stopped_t, value_start, start_only>, run_loop_scheduler>);
+using stopped_start = decltype(lexec::starts_on(std::declval<run_loop_scheduler>(), lexec::just_stopped()));
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<lexec::set_stopped_t>,
+                                      lexec::env_of_t<stopped_start>, start_only>);
+static_assert(std::is_same_v<completion_domain_in<lexec::set_stopped_t, stopped_start, start_only>, lexec::default_domain>);
+using error_start = decltype(lexec::starts_on(lexec::inline_scheduler{}, lexec::just_error(1)));
+static_assert(std::is_same_v<completion_scheduler_in<lexec::set_error_t, error_start, start_only>, lexec::inline_scheduler>);
+static_assert(not std::is_invocable_v<lexec::get_completion_domain_t<lexec::set_stopped_t>, lexec::env_of_t<error_start>,
+                                      start_only>);
+
 TEST_CASE("starts_on starts the sender on the scheduler, which it sees as current") {
     auto other = lexec_test::loop_thread{};
     auto const result = lexec::sync_wait(lexec::starts_on(

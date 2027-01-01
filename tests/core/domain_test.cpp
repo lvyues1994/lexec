@@ -31,6 +31,13 @@ static_assert(std::is_same_v<decltype(lexec::get_domain(lexec::prop{lexec::get_s
 static_assert(std::is_same_v<decltype(lexec::get_domain(lexec::prop{lexec::get_scheduler, domain_scheduler{}})),
                              default_domain>);
 
+// The environment let gives the sender its function returns names the domain of the
+// scheduler that sender starts on, even one that names no domain, so no domain named
+// further out shows through.
+using run_loop_scheduler = lexec::detail::run_loop_scheduler;
+using sched_env_t = lexec::env<lexec::detail::sched_env<run_loop_scheduler>, domain_env_t>;
+static_assert(std::is_same_v<decltype(lexec::get_domain(std::declval<sched_env_t>())), default_domain>);
+
 // just completes wherever it is started, so its completion domain is the start's.
 using just_attrs = lexec::env_of_t<decltype(lexec::just(1))>;
 static_assert(std::is_same_v<decltype(lexec::get_completion_domain<set_value_t>(just_attrs{}, domain_env)), test_domain>);

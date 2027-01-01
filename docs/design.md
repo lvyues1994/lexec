@@ -166,7 +166,9 @@ struct then_op {
 
 就地完成的 sender（`just`、`read_env`，以及 `inline_scheduler` 和 `trampoline_scheduler` 的调度 sender）在启动它的执行代理上完成，因此按 cplusplus/sender-receiver#365 以 `get_start_scheduler(env)` 报告完成调度器，而不是 `get_scheduler(env)`；用 `write_env` 只改写其中一个时两者会不同。只有 `get_scheduler` 的环境不能让这类 sender 报告完成调度器。环境自身不回答 `get_domain` 时，`get_domain(env)` 取启动调度器的完成域。`hide_sched_env` 同时隐藏 `get_scheduler`、`get_start_scheduler` 和 `get_domain`，向调度器询问自身时不会递归回到环境。
 
-`starts_on(sch, child)` 改变的是子任务的启动位置，不保证子任务也在那里完成。后续闭包查询成功完成位置时，`starts_on` 在与降级后的 `let_value` 相同的调度环境中询问子任务。若 `continues_on` 的目标是 `inline_scheduler` 或 `trampoline_scheduler`，调度操作在前驱完成的线程上启动，不会切回外层的启动线程。
+`starts_on(sch, child)` 改变的是子任务的启动位置，不保证子任务也在那里完成。它的完成属性按完成的来源推导：成功完成来自子任务，在降级后的 `let_value` 给子任务的环境中询问，其中 `sch` 是启动调度器，域也是 `sch` 的；错误和停止完成还可能来自最初的调度操作（在转发环境中询问），错误完成也可能来自移动或连接子任务时抛出的异常（位于调度成功完成处）。完成域取各来源的公共域；只有单一来源的通道才报告完成调度器，因为同类型的两个调度器可以是不同的实例。只有错误和停止通道的查询需要计算完成签名，询问成功完成调度器时不会在缺少接收者查询的环境中实例化子任务的连接。
+
+`let` 给第二个 sender 的 `SCHED-ENV` 以调度器自己回答的域为 `get_domain`，否则取调度器的成功完成域（cplusplus/sender-receiver#379），调度器什么都不说时为 `default_domain`，外层命名的域不会透到它旁边。若 `continues_on` 的目标是 `inline_scheduler` 或 `trampoline_scheduler`，调度操作在前驱完成的线程上启动，不会切回外层的启动线程：完成调度器取前驱的，前驱带或不带环境都不回答时才退回目标调度器；完成域随所取的完成调度器，不取环境的域。
 
 不用就不付费：
 

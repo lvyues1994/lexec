@@ -71,6 +71,14 @@ static_assert(std::is_same_v<decltype(lexec::get_completion_domain<>(lexec::get_
                                                                      std::declval<domain_env>())),
                              test_domain>);
 
+// A same-thread destination completes where its predecessor does, so the domain is the
+// predecessor's too, not the one the environment names.
+using pool_then_inline = decltype(lexec::schedule(std::declval<lexec::detail::pool_scheduler>()) |
+                                  lexec::continues_on(lexec::inline_scheduler{}));
+static_assert(std::is_same_v<decltype(lexec::get_completion_domain<set_value_t>(
+                                 std::declval<lexec::env_of_t<pool_then_inline>>(), std::declval<domain_env>())),
+                             lexec::detail::pool_domain>);
+
 } // namespace
 
 TEST_CASE("continues_on completes on the scheduler's thread") {

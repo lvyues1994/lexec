@@ -33,7 +33,8 @@ inline constexpr bool same_thread_scheduler_v = is_one_of_v<Sch, inline_schedule
 
 // An explicit destination overrides the predecessor even when queried
 // with an environment. A same-thread scheduler is only a last fallback,
-// after the predecessor's answers both with and without the environment.
+// after the predecessor's answers both with and without the environment,
+// and its domain then follows from the scheduler that answers.
 template <class Sch>
 struct sched_attrs {
     template <class Tag, class... Env,
@@ -46,6 +47,7 @@ struct sched_attrs {
 
     template <class Tag, class... Env,
               std::enable_if_t<is_one_of_v<Tag, void, set_value_t, set_stopped_t> and
+                                   (not same_thread_scheduler_v<Sch> or sizeof...(Env) == 0) and
                                    std::is_invocable_v<get_completion_domain_t<set_value_t>, Sch const &, Env const &...>,
                                int> = 0>
     constexpr auto query(get_completion_domain_t<Tag>, Env const &...env) const noexcept {
