@@ -83,13 +83,16 @@ constexpr let_forwarded_env_t<LetEnv, env_of_t<T>> get_let_forwarded_env(T const
     }
 }
 
-// The same for an environment a query is asked with, which is borrowed.
-template <class LetEnv, class Env>
-constexpr let_forwarded_env_t<LetEnv, Env const &> make_let_forwarded_env(Env const &rcvr_env) noexcept {
+// The same for an environment a query is asked with, which is borrowed unless Cat, the
+// category to build it in, is Env itself: an owned copy, as when the receiver's
+// environment is returned by value.
+template <class LetEnv, class Env, class Cat = Env const &>
+constexpr let_forwarded_env_t<LetEnv, Cat> make_let_forwarded_env(Env const &rcvr_env) noexcept(
+    noexcept(fwd_env_t<Cat>{std::declval<Env const &>()})) {
     if constexpr (has_query_v<LetEnv const &, get_start_scheduler_t>) {
-        return detail::make_fwd_env(rcvr_env);
+        return fwd_env_t<Cat>{rcvr_env};
     } else {
-        return {detail::make_fwd_env(rcvr_env)};
+        return {fwd_env_t<Cat>{rcvr_env}};
     }
 }
 

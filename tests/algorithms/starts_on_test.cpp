@@ -142,6 +142,49 @@ static_assert(std::is_same_v<completion_scheduler_in<lexec::set_error_t, error_s
 static_assert(not std::is_invocable_v<lexec::get_completion_domain_t<lexec::set_stopped_t>, lexec::env_of_t<error_start>,
                                       start_only>);
 
+// starts_on connects its child in an environment that holds a copy of the receiver's when
+// that is returned by value, as sync_wait's is. A child that says where it completes only
+// in that environment is asked in such a copy, so that a following on finds where to return.
+using sync_wait_env = lexec::detail::sync_wait_env;
+
+template <class Connected>
+struct connected_env_only_attrs {
+    template <class Env, std::enable_if_t<std::is_same_v<Env, Connected>, int> = 0>
+    run_loop_scheduler query(lexec::get_completion_scheduler_t<set_value_t>, Env const &env) const noexcept {
+        return lexec::get_start_scheduler(env);
+    }
+};
+
+template <class Connected>
+struct connected_env_only_sender {
+    using sender_concept = lexec::sender_t;
+    using completion_signatures = lexec::completion_signatures<set_value_t(int)>;
+
+    connected_env_only_attrs<Connected> get_env() const noexcept { return {}; }
+
+    template <class Rcvr>
+    auto connect(Rcvr rcvr) const noexcept {
+        return lexec::connect(lexec::just(1), std::move(rcvr));
+    }
+};
+
+template <class Env>
+using child_env_of = lexec::detail::starts_on_child_env_t<run_loop_scheduler, Env>;
+using child_of_sync_wait = connected_env_only_sender<child_env_of<sync_wait_env>>;
+using connected_env_only_start = decltype(lexec::starts_on(std::declval<run_loop_scheduler>(), child_of_sync_wait{}));
+static_assert(std::is_same_v<completion_scheduler_in<set_value_t, connected_env_only_start, sync_wait_env>,
+                             run_loop_scheduler>);
+static_assert(lexec::is_sender_in_v<decltype(std::declval<connected_env_only_start>() |
+                                             lexec::on(std::declval<run_loop_scheduler>(), lexec::unstoppable)),
+                                    sync_wait_env>);
+
+// A starts_on inside another is connected with the outer one's let receiver, which returns
+// its environment by value, so its child is asked in a copy of that one too.
+using nested_child = connected_env_only_sender<child_env_of<child_env_of<sync_wait_env>>>;
+using nested_start = decltype(lexec::starts_on(std::declval<run_loop_scheduler>(),
+                                               lexec::starts_on(std::declval<run_loop_scheduler>(), nested_child{})));
+static_assert(std::is_same_v<completion_scheduler_in<set_value_t, nested_start, sync_wait_env>, run_loop_scheduler>);
+
 // on is lowered before it is connected, so it reports what the sender it is lowered to
 // reports. A round trip completes where it started, in that scheduler's domain.
 using pool_start_env = lexec::env<lexec::prop<lexec::get_start_scheduler_t, pool_scheduler>, current_only>;
@@ -293,6 +336,18 @@ TEST_CASE("on after starts_on returns to the child's actual completion scheduler
     check(there, destination.id());
     check(there | lexec::continues_on(lexec::inline_scheduler{}), destination.id());
     check(there | lexec::continues_on(lexec::trampoline_scheduler{}), destination.id());
+}
+
+TEST_CASE("on after starts_on asks a child where it completes in the environment it is connected with") {
+    auto source = lexec_test::loop_thread{};
+    auto work = lexec_test::loop_thread{};
+    auto const result = lexec::sync_wait(
+        lexec::starts_on(source.scheduler(), child_of_sync_wait{}) |
+        lexec::on(work.scheduler(), lexec::then([](int v) noexcept { return std::pair{v, std::this_thread::get_id()}; })));
+    REQUIRE(result.has_value());
+    auto const [value, inside] = std::get<0>(*result);
+    CHECK(value == 1);
+    CHECK((inside == work.id()));
 }
 
 TEST_CASE("starts_on and on connect as const lvalues, as a loop connects its child each iteration") {

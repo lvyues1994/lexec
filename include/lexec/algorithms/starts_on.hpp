@@ -59,6 +59,14 @@ struct from_starts_on_schedule {};
 template <class From, class Tag>
 struct starts_on_source {};
 
+// let and write_env join an environment in front of their receiver's and return the
+// result by value, so a starts_on connected with either connects its child with a copy.
+template <class Env>
+inline constexpr bool is_joined_by_value_v = false;
+
+template <class Target, class... Envs>
+inline constexpr bool is_joined_by_value_v<env<env_ref<Target>, Envs...>> = true;
+
 // let_value itself completes with an error where the schedule completed with a value
 // when moving or connecting the child can throw.
 template <class Tag, class Sch, class Child, class Env>
@@ -93,6 +101,24 @@ struct starts_on_attrs {
 
     template <class Env>
     using child_env = starts_on_child_env_t<Sch, Env>;
+
+    // A query's environment is borrowed, and so is the child's environment built from it,
+    // while the child is connected with an owned copy when the receiver's environment is
+    // returned by value. A child that says where it completes only in that one is asked in
+    // a copy, when copying cannot throw. Either says where the same child completes. An
+    // environment let or write_env joined is asked in a copy directly: a nested starts_on
+    // is asked in one, and trying both at every level would double the work at each.
+    template <class Tag, class Cat>
+    struct child_answers_in : std::bool_constant<std::is_invocable_v<get_completion_scheduler_t<Tag>, child_attrs const &,
+                                                                     child_env<Cat> const &>> {};
+
+    template <class Tag, class Env>
+    using child_query_env_t =
+        std::conditional_t<std::conjunction_v<std::is_nothrow_copy_constructible<Env>,
+                                              std::is_nothrow_move_constructible<Env>,
+                                              std::disjunction<std::bool_constant<is_joined_by_value_v<Env>>,
+                                                               std::negation<child_answers_in<Tag, Env const &>>>>,
+                           Env, Env const &>;
 
     template <class Source, class Env>
     struct source_of;
@@ -138,11 +164,27 @@ struct starts_on_attrs {
     template <class Tag, class Env>
     using single_source_t = typename single_source<starts_on_sources_t<Tag, Sch, Child, Env const &>>::type;
 
+    // The category a source is asked in: see child_query_env_t.
+    template <class Source, class Env>
+    struct source_category {
+        using type = Env const &;
+    };
+
+    template <class Tag, class Env>
+    struct source_category<starts_on_source<from_starts_on_child, Tag>, Env> {
+        using type = child_query_env_t<Tag, Env>;
+    };
+
+    template <class Tag, class Env>
+    using single_source_category_t = typename source_category<single_source_t<Tag, Env>, Env>::type;
+
+    template <class Tag, class Env>
+    using single_source_of = source_of<single_source_t<Tag, Env>, single_source_category_t<Tag, Env>>;
+
     template <class Tag, class Env>
     using source_scheduler_t =
-        completion_scheduler_result_t<typename source_of<single_source_t<Tag, Env>, Env const &>::tag,
-                                      typename source_of<single_source_t<Tag, Env>, Env const &>::attrs,
-                                      typename source_of<single_source_t<Tag, Env>, Env const &>::env>;
+        completion_scheduler_result_t<typename single_source_of<Tag, Env>::tag, typename single_source_of<Tag, Env>::attrs,
+                                      typename single_source_of<Tag, Env>::env>;
 
     template <class Tag, class Env>
     using channel_domain_t = typename sources_domain<starts_on_sources_t<Tag, Sch, Child, Env>, Env>::type;
@@ -152,9 +194,7 @@ struct starts_on_attrs {
 
     // Class templates, so that std::conjunction instantiates them only when needed.
     template <class Env>
-    struct child_has_value_scheduler
-        : std::bool_constant<std::is_invocable_v<get_completion_scheduler_t<set_value_t>, child_attrs const &,
-                                                 child_env<Env const &> const &>> {};
+    struct child_has_value_scheduler : child_answers_in<set_value_t, child_query_env_t<set_value_t, Env>> {};
 
     template <class Env>
     struct child_has_value_domain
@@ -167,18 +207,18 @@ struct starts_on_attrs {
     template <class Tag, class Env>
     struct channel_has_domain : std::bool_constant<is_detected_v<channel_domain_t, Tag, Env>> {};
 
-    // Calls fn with the attributes and the environment of the source.
-    template <class Tag, class Env, class Fn>
+    // Calls fn with the attributes and the environment of the source, asked in category Cat.
+    template <class Cat, class Tag, class Env, class Fn>
     constexpr auto with_source(starts_on_source<from_starts_on_child, Tag>, Env const &env, Fn fn) const noexcept {
         auto const schedule_sndr = continues_on(just(), sch);
-        auto const forwarded = detail::make_fwd_env(env);
-        using let_env = let_env_t<set_value_t, schedule_attrs, Env const &>;
+        auto const forwarded = fwd_env_t<Cat>{env};
+        using let_env = let_env_t<set_value_t, schedule_attrs, Cat>;
         let_env const local = detail::make_let_env<set_value_t>(lexec::get_env(schedule_sndr), forwarded);
-        return fn(attrs, child_env<Env const &>{env_ref<let_env>{std::addressof(local)},
-                                                detail::make_let_forwarded_env<let_env>(env)});
+        return fn(attrs, child_env<Cat>{env_ref<let_env>{std::addressof(local)},
+                                        detail::make_let_forwarded_env<let_env, Env, Cat>(env)});
     }
 
-    template <class Tag, class Env, class Fn>
+    template <class Cat, class Tag, class Env, class Fn>
     constexpr auto with_source(starts_on_source<from_starts_on_schedule, Tag>, Env const &env, Fn fn) const noexcept {
         auto const schedule_sndr = continues_on(just(), sch);
         return fn(lexec::get_env(schedule_sndr), detail::make_fwd_env(env));
@@ -187,11 +227,10 @@ struct starts_on_attrs {
     template <class Tag, class Env,
               std::enable_if_t<std::conjunction_v<std::is_same<Tag, set_value_t>, child_has_value_scheduler<Env>>, int> = 0>
     constexpr auto query(get_completion_scheduler_t<Tag> q, Env const &env) const noexcept
-        -> completion_scheduler_result_t<set_value_t, child_attrs, child_env<Env const &>> {
-        return with_source(starts_on_source<from_starts_on_child, set_value_t>{}, env,
-                           [q](auto const &source_attrs, auto const &source_env) noexcept {
-                               return q(source_attrs, source_env);
-                           });
+        -> completion_scheduler_result_t<set_value_t, child_attrs, child_env<child_query_env_t<set_value_t, Env>>> {
+        return with_source<child_query_env_t<set_value_t, Env>>(
+            starts_on_source<from_starts_on_child, set_value_t>{}, env,
+            [q](auto const &source_attrs, auto const &source_env) noexcept { return q(source_attrs, source_env); });
     }
 
     template <class Tag, class Env,
@@ -205,10 +244,11 @@ struct starts_on_attrs {
               std::enable_if_t<std::conjunction_v<is_error_or_stopped<Tag>, channel_has_scheduler<Tag, Env>>, int> = 0>
     constexpr auto query(get_completion_scheduler_t<Tag>, Env const &env) const noexcept -> source_scheduler_t<Tag, Env> {
         using source = single_source_t<Tag, Env>;
-        using source_tag = typename source_of<source, Env const &>::tag;
-        return with_source(source{}, env, [](auto const &source_attrs, auto const &source_env) noexcept {
-            return get_completion_scheduler<source_tag>(source_attrs, source_env);
-        });
+        using source_tag = typename single_source_of<Tag, Env>::tag;
+        return with_source<single_source_category_t<Tag, Env>>(
+            source{}, env, [](auto const &source_attrs, auto const &source_env) noexcept {
+                return get_completion_scheduler<source_tag>(source_attrs, source_env);
+            });
     }
 
     template <class Tag, class Env,
