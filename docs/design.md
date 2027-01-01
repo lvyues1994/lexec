@@ -162,9 +162,15 @@ struct then_op {
 
 `env::query` 按 `[exec.env]` 用具名的标签左值和完美转发的参数依次查找。首个可调用的表达式决定返回类型（包括引用）和 `noexcept`；未命中时通过 SFINAE 排除该重载。`fwd_env`、`env_ref` 和 `hide_sched_env` 保留所转发查询的异常约定。启用异常时，`read_env` 通过 `set_error_t(std::exception_ptr)` 报告自定义查询抛出的异常；禁用异常时不添加这条签名。调度器、停止令牌和分配器查询仍必须不抛异常。
 
-`on` 的默认变换按 C++26 `[exec.on]` 选择返回调度器。`on(sch, sndr)` 取接收者的 `get_start_scheduler(env)`，嵌套时也向外层报告这一成功完成位置。`on(sndr, sch, closure)` 在移动前驱前查 `get_completion_scheduler<set_value_t>(get_env(sndr), env)`。缺少对应调度器时默认变换不可用，`is_sender_in_v` 为 `false`，不再回退到 `get_scheduler`。`just` 通过 `inline_attrs` 用 `get_scheduler(env)` 回答完成调度器查询，是前驱自己的规则。
+`on` 的默认变换按 C++26 `[exec.on]` 选择返回调度器。`on(sch, sndr)` 取接收者的 `get_start_scheduler(env)`，`on(sndr, sch, closure)` 在移动前驱前查 `get_completion_scheduler<set_value_t>(get_env(sndr), env)`。缺少对应调度器时默认变换不可用，`is_sender_in_v` 为 `false`，不再回退到 `get_scheduler`。`just` 通过 `inline_attrs` 用 `get_start_scheduler(env)` 回答完成调度器查询，是前驱自己的规则。
 
-`starts_on(sch, child)` 改变的是子任务的启动位置，不保证子任务也在那里完成。后续闭包查询成功完成位置时，`starts_on` 在与降级后的 `let_value` 相同的调度环境中询问子任务。若 `continues_on` 的目标是 `inline_scheduler` 或 `trampoline_scheduler`，调度操作在前驱完成的线程上启动，不会切回外层的启动线程。
+`on` 在连接时才降级，所以它对各通道完成调度器和完成域的查询，都由它在同一环境中会降级成的 sender 回答（同 stdexec）；降级时用不复制子任务的替身代替子任务。返回调度器是同线程调度器时不会切回，完成位置就是前一步的完成位置。闭包形式返回到其它调度器时，由返回调度器自己回答，不调用闭包，只能移动或只能按右值调用的闭包也能报告完成调度器；返回到同线程调度器时要经常量引用把闭包作用到替身上，这可能复制闭包持有的参数。查询是 `noexcept` 的，所以只有这样调用合法且不会抛异常时才回答完成调度器，否则不回答；完成域只在类型上计算，不受此限。为此，`on` 降级路径上构造 sender 的调用（`partial_closure`、`data_adaptor`、`continues_on`、`schedule_from`、`starts_on`、`on`、`unstoppable`）都标注了条件 `noexcept`；未标注的闭包保守地不回答。其它可转发查询交给子任务。
+
+就地完成的 sender（`just`、`read_env`，以及 `inline_scheduler` 和 `trampoline_scheduler` 的调度 sender）在启动它的执行代理上完成，因此按 cplusplus/sender-receiver#365 以 `get_start_scheduler(env)` 报告完成调度器，而不是 `get_scheduler(env)`；用 `write_env` 只改写其中一个时两者会不同。只有 `get_scheduler` 的环境不能让这类 sender 报告完成调度器。环境自身不回答 `get_domain` 时，`get_domain(env)` 取启动调度器的完成域。`hide_sched_env` 同时隐藏 `get_scheduler`、`get_start_scheduler` 和 `get_domain`，向调度器询问自身时不会递归回到环境。
+
+`starts_on(sch, child)` 改变的是子任务的启动位置，不保证子任务也在那里完成。它的完成属性按完成的来源推导：成功完成来自子任务，在降级后的 `let_value` 给子任务的环境中询问，其中 `sch` 是启动调度器，域也是 `sch` 的；错误和停止完成还可能来自最初的调度操作（在转发环境中询问），错误完成也可能来自移动或连接子任务时抛出的异常（位于调度成功完成处）。完成域取各来源的公共域；只有单一来源的通道才报告完成调度器，因为同类型的两个调度器可以是不同的实例。只有错误和停止通道的查询需要计算完成签名，询问成功完成调度器时不会在缺少接收者查询的环境中实例化子任务的连接。
+
+`let` 给第二个 sender 的 `SCHED-ENV` 以调度器自己回答的域为 `get_domain`，否则取调度器在接收者转发环境中的成功完成域，询问时隐藏该环境的调度器和域（`HIDE-SCHED`，cplusplus/sender-receiver#379），调度器什么都不说时为 `default_domain`，外层命名的域不会透到它旁边。若 `continues_on` 的目标是 `inline_scheduler` 或 `trampoline_scheduler`，调度操作在前驱完成的线程上启动，不会切回外层的启动线程：完成调度器取前驱的。前驱带或不带环境都不回答时，只有环境没有可解析成具体调度器的启动调度器，且按固定类型的属性看前驱可能以该通道完成，才以目标调度器本身作答；同线程调度器不指名自己的执行代理，此时它只表示“就在前驱完成的那个执行代理上”，也不会被解析成别的调度器，与草案和 stdexec 的回答一致。完成域随所取的完成调度器，不取环境的域。目标是其它调度器时，前驱的错误要等调度完成后才送达，调度本身也可能在未指定的执行代理上失败，所以 `continues_on` 不转发前驱关于错误完成位置的回答。
 
 不用就不付费：
 

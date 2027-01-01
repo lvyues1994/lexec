@@ -168,17 +168,17 @@ template <class Env>
 using env_domain_query_t = remove_cvref_t<decltype(std::declval<Env const &>().query(std::declval<get_domain_t>()))>;
 
 template <class Env>
-using env_scheduler_t = remove_cvref_t<decltype(get_scheduler(std::declval<Env const &>()))>;
+using env_start_scheduler_t = remove_cvref_t<decltype(get_start_scheduler(std::declval<Env const &>()))>;
 
 template <class Env>
-using scheduler_domain_t = completion_domain_type_t<set_value_t, env_scheduler_t<Env>, hide_sched_env<Env>>;
+using start_scheduler_domain_t = completion_domain_type_t<set_value_t, env_start_scheduler_t<Env>, hide_sched_env<Env>>;
 
 template <class Env>
 constexpr auto find_env_domain() noexcept {
     if constexpr (is_detected_v<env_domain_query_t, Env>) {
         return type_identity<env_domain_query_t<Env>>{};
-    } else if constexpr (is_detected_v<scheduler_domain_t, Env>) {
-        return type_identity<scheduler_domain_t<Env>>{};
+    } else if constexpr (is_detected_v<start_scheduler_domain_t, Env>) {
+        return type_identity<start_scheduler_domain_t<Env>>{};
     } else {
         return type_identity<default_domain>{};
     }
@@ -187,7 +187,7 @@ constexpr auto find_env_domain() noexcept {
 } // namespace detail
 
 // The domain where operations started with this environment begin: the environment's
-// own domain, else the domain of its scheduler, else default_domain.
+// own domain, else the domain of its start scheduler, else default_domain.
 struct get_domain_t {
     template <class Env>
     constexpr auto operator()(Env const &) const noexcept {
@@ -220,6 +220,21 @@ inline constexpr get_completion_domain_t<Tag> get_completion_domain{};
 
 namespace detail {
 
+template <class Query>
+inline constexpr bool is_completion_query_v = false;
+
+template <class Tag>
+inline constexpr bool is_completion_query_v<get_completion_scheduler_t<Tag>> = true;
+
+template <class Tag>
+inline constexpr bool is_completion_query_v<get_completion_domain_t<Tag>> = true;
+
+template <class Query>
+inline constexpr bool is_completion_domain_query_v = false;
+
+template <class Tag>
+inline constexpr bool is_completion_domain_query_v<get_completion_domain_t<Tag>> = true;
+
 // COMPL-DOMAIN: where a sender with these attributes completes with Tag, or, when its
 // attributes cannot tell, no information.
 template <class Attrs, class Tag, class Env, bool = std::is_invocable_v<get_completion_domain_t<Tag>, Attrs, Env>>
@@ -236,13 +251,16 @@ struct completion_domain_or_unknown<Attrs, Tag, Env, true> {
 template <class Domain>
 using known_domain_t = std::conditional_t<std::is_same_v<Domain, indeterminate_domain<>>, default_domain, Domain>;
 
-// Attributes of a sender that completes, with one of Tags, wherever it is started.
+// Attributes of a sender that completes, with one of Tags, wherever it is started: on
+// the start scheduler, which need not be the environment's current scheduler
+// (cplusplus/sender-receiver#365).
 template <class... Tags>
 struct inline_attrs {
     template <class Tag, class Env,
-              std::enable_if_t<is_one_of_v<Tag, Tags...> and std::is_invocable_v<get_scheduler_t, Env const &>, int> = 0>
+              std::enable_if_t<is_one_of_v<Tag, Tags...> and std::is_invocable_v<get_start_scheduler_t, Env const &>,
+                               int> = 0>
     constexpr auto query(get_completion_scheduler_t<Tag>, Env const &env) const noexcept {
-        return get_scheduler(env);
+        return get_start_scheduler(env);
     }
 
     template <class Tag, class Env, std::enable_if_t<is_one_of_v<Tag, Tags...>, int> = 0>

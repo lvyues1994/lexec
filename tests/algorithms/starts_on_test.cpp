@@ -34,9 +34,10 @@ static_assert(not std::is_invocable_v<lexec::connect_t, round_trip, lexec_test::
 template <class Child>
 using with_closure = decltype(lexec::on(std::declval<Child>(), lexec::inline_scheduler{}, lexec::unstoppable));
 
-// just answers the completion query via get_scheduler; a sender without attributes cannot.
-static_assert(lexec::is_sender_in_v<with_closure<decltype(lexec::just(1))>, current_only>);
-static_assert(not lexec::is_sender_in_v<with_closure<decltype(lexec::just(1))>, start_only>);
+// just completes where it is started, so it answers the completion query with the start
+// scheduler. The current scheduler alone does not tell, nor does a sender without attributes.
+static_assert(lexec::is_sender_in_v<with_closure<decltype(lexec::just(1))>, start_only>);
+static_assert(not lexec::is_sender_in_v<with_closure<decltype(lexec::just(1))>, current_only>);
 static_assert(not lexec::is_sender_in_v<with_closure<lexec_test::value_or_stopped_sender>,
                                        lexec::env<current_only, start_only>>);
 static_assert(lexec::is_sender_in_v<with_closure<round_trip>, start_only>);
@@ -53,6 +54,37 @@ struct allocator_sender {
         return lexec::connect(lexec::just(42), std::move(rcvr));
     }
 };
+
+struct make_allocator_sender {
+    allocator_sender operator()() const noexcept { return {}; }
+};
+
+struct pass_on {
+    auto operator()(int const v) const noexcept { return lexec::just(v); }
+};
+
+// Asking where a sender completes does not connect a child that needs the allocator the
+// environment lacks, even through a same-thread destination, an on, or a destination that
+// hides where errors happen.
+using allocator_let = decltype(lexec::let_value(lexec::just(), make_allocator_sender{}));
+using after_allocator_let = decltype(lexec::let_value(std::declval<allocator_let>(), pass_on{}));
+using allocator_let_inline =
+    decltype(std::declval<after_allocator_let>() | lexec::continues_on(lexec::inline_scheduler{}));
+static_assert(std::is_invocable_v<lexec::get_completion_scheduler_t<set_value_t>, lexec::env_of_t<allocator_let_inline>,
+                                  start_only>);
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<lexec::set_error_t>,
+                                      lexec::env_of_t<allocator_let_inline>, start_only>);
+static_assert(std::is_invocable_v<
+              lexec::get_completion_scheduler_t<set_value_t>,
+              lexec::env_of_t<decltype(lexec::on(lexec::inline_scheduler{}, std::declval<after_allocator_let>()))>,
+              start_only>);
+using allocator_let_onto_pool =
+    decltype(lexec::starts_on(std::declval<lexec::detail::pool_scheduler>(), std::declval<after_allocator_let>()) |
+             lexec::continues_on(std::declval<lexec::detail::pool_scheduler>()));
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<lexec::set_error_t>,
+                                      lexec::env_of_t<allocator_let_onto_pool>, start_only>);
+static_assert(not std::is_invocable_v<lexec::get_completion_domain_t<lexec::set_error_t>,
+                                      lexec::env_of_t<allocator_let_onto_pool>, start_only>);
 
 struct pinned_env {
     pinned_env() = default;
@@ -72,6 +104,87 @@ static_assert(lexec::is_sender_in_v<with_closure<borrowed_trip>, pinned_env cons
 // starts_on's initial schedule also supplies a scheduler without an ambient one.
 using inline_launch = decltype(lexec::starts_on(lexec::inline_scheduler{}, lexec::read_env(lexec::get_scheduler)));
 static_assert(lexec::is_sender_in_v<inline_launch, lexec::env<>>);
+
+template <class Tag, class Sndr, class Env>
+using completion_scheduler_in = decltype(lexec::get_completion_scheduler<Tag>(std::declval<lexec::env_of_t<Sndr>>(),
+                                                                              std::declval<Env>()));
+
+template <class Tag, class Sndr, class Env>
+using completion_domain_in = decltype(lexec::get_completion_domain<Tag>(std::declval<lexec::env_of_t<Sndr>>(),
+                                                                        std::declval<Env>()));
+
+// starts_on's child completes in the environment it is started in. A domain named further
+// out does not show through next to the scheduler it starts on, so the completion domain
+// is that scheduler's, as its completion scheduler is.
+struct outer_domain {};
+using outer_env = lexec::env<lexec::prop<lexec::get_domain_t, outer_domain>, start_only>;
+using pool_scheduler = lexec::detail::pool_scheduler;
+using pool_start = decltype(lexec::starts_on(std::declval<pool_scheduler>(), lexec::just()));
+static_assert(std::is_same_v<completion_scheduler_in<set_value_t, pool_start, outer_env>, pool_scheduler>);
+static_assert(std::is_same_v<completion_domain_in<set_value_t, pool_start, outer_env>, lexec::detail::pool_domain>);
+static_assert(std::is_same_v<completion_domain_in<void, pool_start, outer_env>, lexec::detail::pool_domain>);
+
+// Stopped and error completions come from the child, in that environment, and from the
+// schedule. Only a channel with one source names a completion scheduler.
+using run_loop_scheduler = lexec::detail::run_loop_scheduler;
+using value_start = decltype(lexec::starts_on(std::declval<run_loop_scheduler>(), lexec::just(1)));
+static_assert(std::is_same_v<completion_scheduler_in<lexec::set_stopped_t, value_start, start_only>, run_loop_scheduler>);
+using stopped_start = decltype(lexec::starts_on(std::declval<run_loop_scheduler>(), lexec::just_stopped()));
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<lexec::set_stopped_t>,
+                                      lexec::env_of_t<stopped_start>, start_only>);
+static_assert(std::is_same_v<completion_domain_in<lexec::set_stopped_t, stopped_start, start_only>, lexec::default_domain>);
+using error_start = decltype(lexec::starts_on(lexec::inline_scheduler{}, lexec::just_error(1)));
+static_assert(std::is_same_v<completion_scheduler_in<lexec::set_error_t, error_start, start_only>, lexec::inline_scheduler>);
+static_assert(not std::is_invocable_v<lexec::get_completion_domain_t<lexec::set_stopped_t>, lexec::env_of_t<error_start>,
+                                      start_only>);
+
+// on is lowered before it is connected, so it reports what the sender it is lowered to
+// reports. A round trip completes where it started, in that scheduler's domain.
+using pool_start_env = lexec::env<lexec::prop<lexec::get_start_scheduler_t, pool_scheduler>, current_only>;
+using pool_trip = decltype(lexec::on(lexec::inline_scheduler{}, lexec::just()));
+static_assert(std::is_same_v<completion_scheduler_in<set_value_t, pool_trip, pool_start_env>, pool_scheduler>);
+static_assert(std::is_same_v<completion_domain_in<set_value_t, pool_trip, pool_start_env>, lexec::detail::pool_domain>);
+
+// Its errors are delivered on the start scheduler only if scheduling there succeeds.
+using error_trip_on_pool = decltype(lexec::on(std::declval<pool_scheduler>(), lexec::just_error(1)));
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<lexec::set_error_t>,
+                                      lexec::env_of_t<error_trip_on_pool>, pool_start_env>);
+
+// A return to a scheduler that is not a same-thread one answers for itself, without a
+// copy of the closure, which can be move-only.
+struct move_only_value {
+    std::unique_ptr<int> value;
+    int operator()() const noexcept { return *value; }
+};
+using run_loop_start = lexec::prop<lexec::get_start_scheduler_t, run_loop_scheduler>;
+using move_only_closure =
+    decltype(lexec::on(lexec::just(), std::declval<run_loop_scheduler>(), lexec::then(std::declval<move_only_value>())));
+static_assert(std::is_same_v<completion_scheduler_in<set_value_t, move_only_closure, run_loop_start>, run_loop_scheduler>);
+
+// A same-thread return is found by calling the closure through a const reference: only
+// where that is valid and cannot throw, as the query cannot. Domains are only computed.
+struct rvalue_only_closure : lexec::sender_adaptor_closure<rvalue_only_closure> {
+    template <class Sndr>
+    auto operator()(Sndr &&sndr) && noexcept -> decltype(lexec::unstoppable(std::declval<Sndr>())) {
+        return lexec::unstoppable(static_cast<Sndr &&>(sndr));
+    }
+};
+struct throwing_copy {
+    throwing_copy() = default;
+    throwing_copy(throwing_copy const &) noexcept(false) {}
+    throwing_copy(throwing_copy &&) = default;
+    void operator()() const noexcept {}
+};
+template <class Closure>
+using same_thread_return = decltype(lexec::on(lexec::just(), lexec::inline_scheduler{}, std::declval<Closure>()));
+using throwing_copy_return = same_thread_return<decltype(lexec::then(throwing_copy{}))>;
+static_assert(std::is_same_v<completion_scheduler_in<set_value_t, same_thread_return<lexec::unstoppable_t>, start_only>,
+                             lexec::inline_scheduler>);
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_value_t>,
+                                      lexec::env_of_t<same_thread_return<rvalue_only_closure>>, start_only>);
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_value_t>, lexec::env_of_t<throwing_copy_return>,
+                                      start_only>);
+static_assert(std::is_same_v<completion_domain_in<set_value_t, throwing_copy_return, start_only>, lexec::default_domain>);
 
 TEST_CASE("starts_on starts the sender on the scheduler, which it sees as current") {
     auto other = lexec_test::loop_thread{};
@@ -176,6 +289,44 @@ TEST_CASE("starts_on and on connect as const lvalues, as a loop connects its chi
     lexec::sync_wait(lexec::repeat_until(lexec::on(other.scheduler(), lexec::just()) |
                                          lexec::then([&count]() noexcept { return ++count == 3; })));
     CHECK(count == 3);
+}
+
+TEST_CASE("on after a return to a same-thread scheduler returns where that return completed") {
+    auto worker = lexec_test::loop_thread{};
+    auto other = lexec_test::loop_thread{};
+    auto const inline_start = start_only{lexec::get_start_scheduler, lexec::inline_scheduler{}};
+    // The inline start scheduler makes each round trip complete where its work completed.
+    auto const closure_form = lexec::sync_wait(
+        lexec::on(lexec::just(), worker.scheduler(), lexec::unstoppable) |
+        lexec::then([]() noexcept { return std::this_thread::get_id(); }) |
+        lexec::on(other.scheduler(), lexec::then([](std::thread::id before) noexcept { return before; })) |
+        lexec::then([](std::thread::id before) noexcept { return std::pair{before, std::this_thread::get_id()}; }) |
+        lexec::write_env(inline_start));
+    auto const trip = lexec::sync_wait(
+        lexec::on(other.scheduler(), lexec::schedule(worker.scheduler())) |
+        lexec::then([]() noexcept { return std::this_thread::get_id(); }) |
+        lexec::on(other.scheduler(), lexec::then([](std::thread::id before) noexcept { return before; })) |
+        lexec::then([](std::thread::id before) noexcept { return std::pair{before, std::this_thread::get_id()}; }) |
+        lexec::write_env(inline_start));
+    REQUIRE(closure_form.has_value());
+    REQUIRE(trip.has_value());
+    for (auto const &[before, after] : {std::get<0>(*closure_form), std::get<0>(*trip)}) {
+        auto const completed_on_worker = before == worker.id();
+        auto const returned_to_worker = after == worker.id();
+        CHECK(completed_on_worker);
+        CHECK(returned_to_worker);
+    }
+}
+
+TEST_CASE("on(sch, sndr) reports its start scheduler for stopped completions too") {
+    auto start = lexec::run_loop{};
+    auto launch = lexec::run_loop{};
+    auto elsewhere = lexec::run_loop{};
+    auto const trip = lexec::on(launch.get_scheduler(), lexec::schedule(elsewhere.get_scheduler()));
+    auto const reported = lexec::get_completion_scheduler<lexec::set_stopped_t>(
+        lexec::get_env(trip), lexec::prop{lexec::get_start_scheduler, start.get_scheduler()});
+    auto const is_start = reported == start.get_scheduler();
+    CHECK(is_start);
 }
 
 TEST_CASE("on with a closure runs the closure on the scheduler and completes where the sender did") {

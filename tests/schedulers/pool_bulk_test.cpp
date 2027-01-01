@@ -62,6 +62,10 @@ static_assert(is_pool_bulk_sender_v<transformed_t<decltype(std::declval<pool_sch
 static_assert(std::is_same_v<lexec::tag_of_t<transformed_t<sequenced_bulk>>, lexec::bulk_chunked_t>);
 static_assert(std::is_same_v<transformed_t<decltype(lexec::just() | lexec::bulk_chunked(lexec::par, 8, ignore_chunk{}))>,
                              decltype(lexec::just() | lexec::bulk_chunked(lexec::par, 8, ignore_chunk{}))>);
+// So does bulk work after a sender started on the pool that completes there.
+static_assert(is_pool_bulk_sender_v<transformed_t<decltype(lexec::starts_on(std::declval<lexec::detail::pool_scheduler>(),
+                                                                            lexec::just()) |
+                                                           lexec::bulk_chunked(lexec::par, 8, ignore_chunk{}))>>);
 
 // Values are stored, so the pool's version sends them decayed.
 static_assert(std::is_same_v<completion_signatures_of_t<decltype(std::declval<pool_schedule>() |
@@ -174,6 +178,24 @@ TEST_CASE("an empty shape on a static_thread_pool invokes nothing and sends the 
                                          lexec::bulk(lexec::par, 0, [&calls](int, int) noexcept { ++calls; }));
     CHECK(std::get<0>(*result) == 3);
     CHECK(calls == 0);
+}
+
+TEST_CASE("bulk and on after when_all on a static_thread_pool run in the domain that when_all names") {
+    auto pool = lexec::static_thread_pool{2};
+    auto const sch = pool.get_scheduler();
+    auto seen = coverage{8};
+    auto const bulk = lexec::sync_wait(lexec::when_all(lexec::schedule(sch), lexec::schedule(sch)) |
+                                       lexec::let_value([&seen] {
+                                           return lexec::just() | lexec::bulk(lexec::par, 8, [&seen](int const i) noexcept {
+                                                      seen.hit(static_cast<std::size_t>(i));
+                                                  });
+                                       }));
+    CHECK(bulk.has_value());
+    CHECK(seen.each_once());
+    auto const trip =
+        lexec::sync_wait(lexec::when_all(lexec::schedule(sch)) | lexec::let_value([sch] { return lexec::on(sch, lexec::just(1)); }));
+    REQUIRE(trip.has_value());
+    CHECK(std::get<0>(*trip) == 1);
 }
 
 TEST_CASE("consecutive pool bulk operations each see the previous one's writes") {

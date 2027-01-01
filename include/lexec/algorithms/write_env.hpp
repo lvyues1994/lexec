@@ -9,6 +9,7 @@
 #include <lexec/stop_token.hpp>
 
 #include <type_traits>
+#include <utility>
 
 namespace lexec {
 
@@ -45,7 +46,8 @@ inline constexpr write_env_t write_env{};
 // Hides the receiver's stop token: the sender sees a token that can never be stopped.
 struct unstoppable_t : sender_adaptor_closure<unstoppable_t> {
     template <class Sndr, std::enable_if_t<is_sender_v<Sndr>, int> = 0>
-    constexpr auto operator()(Sndr &&sndr) const {
+    constexpr auto operator()(Sndr &&sndr) const
+        noexcept(noexcept(write_env(std::declval<Sndr>(), std::declval<prop<get_stop_token_t, never_stop_token>>()))) {
         return write_env(static_cast<Sndr &&>(sndr), prop{get_stop_token, never_stop_token{}});
     }
 };

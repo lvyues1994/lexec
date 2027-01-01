@@ -1,5 +1,6 @@
 #include "../support/loop_thread.hpp"
 #include "../support/test_receivers.hpp"
+#include "../support/test_senders.hpp"
 
 #include <lexec/execution.hpp>
 
@@ -70,6 +71,28 @@ static_assert(std::is_same_v<decltype(lexec::get_completion_domain<>(
 static_assert(std::is_same_v<decltype(lexec::get_completion_domain<>(lexec::get_env(lexec::schedule_from(lexec::just(1))),
                                                                      std::declval<domain_env>())),
                              test_domain>);
+
+// A same-thread destination completes where its predecessor does, so the domain is the
+// predecessor's too, not the one the environment names.
+using pool_then_inline = decltype(lexec::schedule(std::declval<lexec::detail::pool_scheduler>()) |
+                                  lexec::continues_on(lexec::inline_scheduler{}));
+static_assert(std::is_same_v<decltype(lexec::get_completion_domain<set_value_t>(
+                                 std::declval<lexec::env_of_t<pool_then_inline>>(), std::declval<domain_env>())),
+                             lexec::detail::pool_domain>);
+
+// Errors are delivered after the schedule, which can itself fail anywhere, so where the
+// predecessor raised them is not where continues_on's happen.
+using errors_onto_run_loop = decltype(lexec::just_error(1) | lexec::continues_on(std::declval<run_loop_scheduler>()));
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_error_t>, lexec::env_of_t<errors_onto_run_loop>,
+                                      lexec::prop<lexec::get_start_scheduler_t, run_loop_scheduler>>);
+static_assert(not std::is_invocable_v<lexec::get_completion_domain_t<set_error_t>, lexec::env_of_t<errors_onto_run_loop>,
+                                      lexec::prop<lexec::get_start_scheduler_t, run_loop_scheduler>>);
+
+// Nor does a same-thread destination stand for the start scheduler: after a predecessor
+// that does not say where it completes, it does not say either.
+using unknown_then_inline = decltype(lexec_test::value_or_stopped_sender{} | lexec::continues_on(lexec::inline_scheduler{}));
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_value_t>, lexec::env_of_t<unknown_then_inline>,
+                                      lexec::prop<lexec::get_start_scheduler_t, run_loop_scheduler>>);
 
 } // namespace
 

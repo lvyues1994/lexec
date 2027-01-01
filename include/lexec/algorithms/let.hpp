@@ -27,15 +27,22 @@ struct let_stopped_t;
 
 namespace detail {
 
-// SCHED-ENV: an environment whose current scheduler is Sch.
-template <class Sch>
+// SCHED-ENV: an environment whose current and start scheduler is Sch. Its domain is the
+// one Sch names, or else Sch's value completion domain in the receiver's forwarded
+// environment Env without its schedulers and domain (cplusplus/sender-receiver#379),
+// default_domain when Sch names none, so that a domain named further out never shows
+// through next to Sch.
+template <class Sch, class Env = env<>>
 struct sched_env {
     constexpr Sch query(get_scheduler_t) const noexcept { return sch; }
     constexpr Sch query(get_start_scheduler_t) const noexcept { return sch; }
 
-    template <class S = Sch, std::enable_if_t<has_query_v<S const &, get_domain_t>, int> = 0>
     constexpr auto query(get_domain_t) const noexcept {
-        return sch.query(get_domain_t{});
+        if constexpr (has_query_v<Sch const &, get_domain_t>) {
+            return sch.query(get_domain_t{});
+        } else {
+            return completion_domain_type_t<set_value_t, Sch, hide_sched_env<Env>>{};
+        }
     }
 
     Sch sch;
@@ -48,7 +55,7 @@ template <class SetTag, class Attrs, class... FwdEnv>
 constexpr auto make_let_env([[maybe_unused]] Attrs const &attrs, [[maybe_unused]] FwdEnv const &...rcvr_env) noexcept {
     if constexpr (is_detected_v<completion_scheduler_result_t, SetTag, Attrs, FwdEnv...>) {
         using scheduler = completion_scheduler_result_t<SetTag, Attrs, FwdEnv...>;
-        return sched_env<scheduler>{get_completion_scheduler<SetTag>(attrs, rcvr_env...)};
+        return sched_env<scheduler, FwdEnv...>{get_completion_scheduler<SetTag>(attrs, rcvr_env...)};
     } else if constexpr (is_detected_v<completion_domain_type_t, SetTag, Attrs, FwdEnv...>) {
         return prop{get_domain, completion_domain_type_t<SetTag, Attrs, FwdEnv...>{}};
     } else {
