@@ -348,16 +348,34 @@ constexpr auto lower_on(Data &&data, Child &&child, Env const &env) noexcept(
     return continues_on(static_cast<Data &&>(data).closure(continues_on(static_cast<Child &&>(child), data.sch)), orig);
 }
 
-// Stands in for on's child when on is lowered to answer a query about its completions:
-// it has the child's completions, attributes and exception specifications, without a
-// copy of the child. It is never connected.
+// Copies and moves as Child does, as far as whether it can be copied and whether copying
+// or moving can throw.
+template <class Child, bool = std::is_copy_constructible_v<Child>>
+struct copies_like {
+    copies_like() = default;
+    constexpr copies_like(copies_like const &) noexcept(std::is_nothrow_copy_constructible_v<Child>) {}
+    constexpr copies_like(copies_like &&) noexcept(std::is_nothrow_move_constructible_v<Child>) {}
+    copies_like &operator=(copies_like const &) = delete;
+    copies_like &operator=(copies_like &&) = delete;
+};
+
 template <class Child>
-struct on_child_proxy {
+struct copies_like<Child, false> {
+    copies_like() = default;
+    copies_like(copies_like const &) = delete;
+    constexpr copies_like(copies_like &&) noexcept(std::is_nothrow_move_constructible_v<Child>) {}
+    copies_like &operator=(copies_like const &) = delete;
+    copies_like &operator=(copies_like &&) = delete;
+};
+
+// Stands in for on's child when on is lowered to answer a query about its completions:
+// it has the child's completions, attributes and exception specifications, and copies
+// as the child does, without a copy of the child. It is never connected.
+template <class Child>
+struct on_child_proxy : copies_like<Child> {
     using sender_concept = sender_t;
 
     constexpr explicit on_child_proxy(Child const &child_) noexcept : child(std::addressof(child_)) {}
-    constexpr on_child_proxy(on_child_proxy &&other) noexcept(std::is_nothrow_move_constructible_v<Child>)
-        : child(other.child) {}
 
     template <class Self, class... Env>
     static auto get_completion_signatures()

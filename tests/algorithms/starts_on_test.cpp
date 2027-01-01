@@ -233,6 +233,18 @@ static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_valu
                                       start_only>);
 static_assert(std::is_same_v<completion_domain_in<set_value_t, throwing_copy_return, start_only>, lexec::default_domain>);
 
+// The stand-in for the child copies as the child does, so a closure that copies its input
+// is applied to it as it would be to the child.
+struct copying_closure : lexec::sender_adaptor_closure<copying_closure> {
+    template <class Sndr>
+    auto operator()(Sndr const &sndr) const noexcept(std::is_nothrow_copy_constructible_v<Sndr>)
+        -> decltype(lexec::unstoppable(Sndr(sndr))) {
+        return lexec::unstoppable(Sndr(sndr));
+    }
+};
+static_assert(std::is_same_v<completion_scheduler_in<set_value_t, same_thread_return<copying_closure>, start_only>,
+                             lexec::inline_scheduler>);
+
 // A loop closure connects its child again as an lvalue for each iteration, which the
 // stand-in for the child supports as the child does.
 using stoppable_start_only =
