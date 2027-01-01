@@ -196,8 +196,9 @@ struct then_domain {
     }
 };
 
+// A scheduler names its domain as the one its work completes in (cplusplus/sender-receiver#379).
 struct then_scheduler : lexec::inline_scheduler {
-    then_domain query(lexec::get_domain_t) const noexcept { return {}; }
+    then_domain query(lexec::get_completion_domain_t<lexec::set_value_t>) const noexcept { return {}; }
 };
 
 TEST_CASE("let uses the connected environment category to select the completion domain") {

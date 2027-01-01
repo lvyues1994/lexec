@@ -27,21 +27,19 @@ struct let_stopped_t;
 
 namespace detail {
 
-// SCHED-ENV: an environment whose start scheduler is Sch. Its domain is the one Sch
-// names, or else Sch's value completion domain in the receiver's forwarded environment
-// Env without its schedulers and domain (cplusplus/sender-receiver#379), default_domain
-// when Sch names none, so that a domain named further out never shows through next to
-// Sch. As in the draft, it does not name a current scheduler: the receiver's still is.
+// SCHED-ENV: an environment whose start scheduler is Sch. Its domain is Sch's value
+// completion domain in the receiver's forwarded environment Env without its schedulers
+// and domain (cplusplus/sender-receiver#379), default_domain when Sch names none, so that
+// a domain named further out never shows through next to Sch. A domain Sch answers
+// get_domain with, which the draft used before, is not: it need not be where Sch
+// completes (cplusplus/sender-receiver#387). As in the draft, it does not name a current
+// scheduler: the receiver's still is.
 template <class Sch, class Env = env<>>
 struct sched_env {
     constexpr Sch query(get_start_scheduler_t) const noexcept { return sch; }
 
     constexpr auto query(get_domain_t) const noexcept {
-        if constexpr (has_query_v<Sch const &, get_domain_t>) {
-            return sch.query(get_domain_t{});
-        } else {
-            return completion_domain_type_t<set_value_t, Sch, hide_sched_env<Env>>{};
-        }
+        return completion_domain_type_t<set_value_t, Sch, hide_sched_env<Env>>{};
     }
 
     Sch sch;

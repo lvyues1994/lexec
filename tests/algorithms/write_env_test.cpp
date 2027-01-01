@@ -8,6 +8,13 @@
 #include <memory>
 #include <type_traits>
 
+namespace write_env_test {
+
+struct outer_domain {};
+struct written_domain {};
+
+} // namespace write_env_test
+
 namespace {
 
 using lexec::completion_signatures;
@@ -40,6 +47,16 @@ static_assert(not lexec::is_sender_in_v<unanswered, answer_env const &>);
 static_assert(std::is_same_v<completion_signatures_of_t<decltype(lexec::write_env(lexec_test::value_or_stopped_sender{},
                                                                                   lexec::prop{answer, 1}))>,
                              completion_signatures<set_value_t(int), set_stopped_t()>>);
+
+// A start scheduler written without a domain takes the receiver's domain's place: the
+// domain is that scheduler's, as it must be (cplusplus/sender-receiver#387).
+using write_env_test::outer_domain;
+using write_env_test::written_domain;
+using written_start =
+    decltype(lexec::write_env(lexec::read_env(lexec::get_domain),
+                              lexec::prop{lexec::get_start_scheduler, lexec_test::scheduler_in<written_domain>{}}));
+static_assert(std::is_same_v<completion_signatures_of_t<written_start, lexec::prop<lexec::get_domain_t, outer_domain>>,
+                             completion_signatures<set_value_t(written_domain)>>);
 
 } // namespace
 

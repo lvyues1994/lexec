@@ -1,3 +1,5 @@
+#include "../support/test_senders.hpp"
+
 #include <lexec/execution.hpp>
 
 #include <doctest/doctest.h>
@@ -148,7 +150,9 @@ static_assert(std::is_same_v<decltype(lexec::transform_sender(lvalue_sender, lex
 
 } // namespace
 
-auto const rewriting = rewriting_env{lexec::get_domain, rewriting_domain{}};
+// A domain is stated by the scheduler things start on, whose domain it must be
+// (cplusplus/sender-receiver#387).
+auto const rewriting = lexec::prop{lexec::get_start_scheduler, lexec_test::scheduler_in<rewriting_domain>{}};
 
 TEST_CASE("connect applies the completion domain's transformations until the sender stops changing") {
     auto const result = lexec::sync_wait(lexec::write_env(lexec::just(41) | lexec::then(add_one{}), rewriting));
@@ -163,8 +167,8 @@ TEST_CASE("senders the domain does not transform connect unchanged") {
 }
 
 TEST_CASE("connect applies the starting domain's start transformations") {
-    auto const result =
-        lexec::sync_wait(lexec::write_env(lexec::just(start_marker{}), lexec::prop{lexec::get_domain, starting_domain{}}));
+    auto const result = lexec::sync_wait(lexec::write_env(
+        lexec::just(start_marker{}), lexec::prop{lexec::get_start_scheduler, lexec_test::scheduler_in<starting_domain>{}}));
     CHECK(std::get<0>(*result) == 42);
 }
 

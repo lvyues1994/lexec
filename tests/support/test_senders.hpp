@@ -149,4 +149,32 @@ struct tracked_sender {
     int value;
 };
 
+// A scheduler in Domain, which is where its schedule sender says it completes. It schedules
+// inline: only its queries and Domain's customizations tell it apart.
+template <class Domain>
+struct scheduler_in {
+    using scheduler_concept = lexec::scheduler_t;
+
+    struct attrs {
+        scheduler_in query(lexec::get_completion_scheduler_t<lexec::set_value_t>) const noexcept { return {}; }
+    };
+
+    struct sender {
+        using sender_concept = lexec::sender_t;
+        using completion_signatures = lexec::completion_signatures<lexec::set_value_t()>;
+
+        attrs get_env() const noexcept { return {}; }
+
+        template <class Rcvr>
+        auto connect(Rcvr rcvr) const noexcept {
+            return lexec::connect(lexec::just(), std::move(rcvr));
+        }
+    };
+
+    sender schedule() const noexcept { return {}; }
+    Domain query(lexec::get_completion_domain_t<lexec::set_value_t>) const noexcept { return {}; }
+    bool operator==(scheduler_in const &) const noexcept { return true; }
+    bool operator!=(scheduler_in const &) const noexcept { return false; }
+};
+
 } // namespace lexec_test

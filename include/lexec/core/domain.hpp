@@ -147,12 +147,42 @@ constexpr auto find_scheduler_domain() noexcept {
     }
 }
 
+// The domain of the scheduler a sender completes on with Tag, as get_completion_domain
+// gives it for that scheduler, default_domain included, which is what a completion
+// domain must agree with (cplusplus/sender-receiver#387). A scheduler that answers for
+// itself is not checked against itself.
+template <class Tag, class Attrs, class... Envs>
+constexpr auto find_completion_scheduler_domain() noexcept {
+    if constexpr (is_detected_v<completion_scheduler_result_t, Tag, Attrs, Envs...>) {
+        using scheduler = completion_scheduler_result_t<Tag, Attrs, Envs...>;
+        // Not even named for a scheduler asked about itself: its domain is being found.
+        if constexpr (std::is_same_v<scheduler, remove_cvref_t<Attrs>>) {
+            return domain_not_found<Tag>{};
+        } else if constexpr (is_detected_v<completion_domain_type_t, set_value_t, scheduler, Envs...>) {
+            return type_identity<completion_domain_type_t<set_value_t, scheduler, Envs...>>{};
+        } else {
+            return domain_not_found<Tag>{};
+        }
+    } else {
+        return domain_not_found<Tag>{};
+    }
+}
+
 template <class Tag, class Attrs, class... Envs>
 constexpr auto find_completion_domain() noexcept {
     // Preserve borrowed vs. owned when an adaptor computes its children's
     // environments. This is type-only; the query never consumes an environment.
     if constexpr (has_try_query_v<Attrs, get_completion_domain_t<Tag>, stored_env_t<Envs> const &&...>) {
-        return type_identity<try_query_result_t<get_completion_domain_t<Tag>, Attrs, stored_env_t<Envs> const &&...>>{};
+        using domain = try_query_result_t<get_completion_domain_t<Tag>, Attrs, stored_env_t<Envs> const &&...>;
+        if constexpr (not std::is_void_v<Tag>) {
+            using scheduler_domain = decltype(find_completion_scheduler_domain<Tag, Attrs, Envs...>());
+            if constexpr (not std::is_same_v<scheduler_domain, domain_not_found<Tag>>) {
+                static_assert(std::is_same_v<domain, typename scheduler_domain::type>,
+                              "lexec::get_completion_domain: a completion domain must be the domain of the completion "
+                              "scheduler (cplusplus/sender-receiver#387)");
+            }
+        }
+        return type_identity<domain>{};
     } else if constexpr (std::is_void_v<Tag>) {
         return find_completion_domain<set_value_t, Attrs, Envs...>();
     } else if constexpr (not std::is_same_v<decltype(find_scheduler_domain<Tag, Attrs, Envs...>()), domain_not_found<Tag>>) {
@@ -176,6 +206,11 @@ using start_scheduler_domain_t = completion_domain_type_t<set_value_t, env_start
 template <class Env>
 constexpr auto find_env_domain() noexcept {
     if constexpr (is_detected_v<env_domain_query_t, Env>) {
+        if constexpr (is_detected_v<start_scheduler_domain_t, Env>) {
+            static_assert(std::is_same_v<env_domain_query_t<Env>, start_scheduler_domain_t<Env>>,
+                          "lexec::get_domain: an environment's domain must be the domain of its start scheduler "
+                          "(cplusplus/sender-receiver#387)");
+        }
         return type_identity<env_domain_query_t<Env>>{};
     } else if constexpr (is_detected_v<start_scheduler_domain_t, Env>) {
         return type_identity<start_scheduler_domain_t<Env>>{};

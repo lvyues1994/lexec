@@ -19,8 +19,18 @@ namespace detail {
 
 // Only the receiver's environment is filtered. The written layer can answer
 // the child even when no receiver environment was supplied for the signatures.
+// A start scheduler written without a domain takes the receiver's domain's place, so that
+// the domain is that scheduler's (cplusplus/sender-receiver#387), as under SCHED-ENV.
+template <class Written>
+inline constexpr bool writes_start_only_v =
+    has_query_v<Written const &, get_start_scheduler_t> and not has_query_v<Written const &, get_domain_t>;
+
+template <class Written, class Env>
+using write_env_forwarded_t =
+    std::conditional_t<writes_start_only_v<Written>, fwd_env_hiding<Env, get_domain_t>, fwd_env_t<Env>>;
+
 template <class Written, class... Env>
-using write_env_joined_t = env<env_ref<Written>, fwd_env_t<Env>...>;
+using write_env_joined_t = env<env_ref<Written>, write_env_forwarded_t<Written, Env>...>;
 
 struct write_env_impls : default_impls {
     template <class Self, class... Env>
@@ -29,7 +39,13 @@ struct write_env_impls : default_impls {
     template <class Index, class Written, class Rcvr>
     static constexpr auto get_env(Index, Written const &written, Rcvr const &rcvr) noexcept
         -> write_env_joined_t<Written, env_of_t<Rcvr>> {
-        return detail::join_fwd_env([&written] { return env_ref<Written>{&written}; }, rcvr);
+        return detail::join_env_with([&written] { return env_ref<Written>{&written}; }, [&rcvr] {
+            if constexpr (writes_start_only_v<Written>) {
+                return detail::get_fwd_env_hiding<get_domain_t>(rcvr);
+            } else {
+                return detail::get_fwd_env(rcvr);
+            }
+        });
     }
 };
 
