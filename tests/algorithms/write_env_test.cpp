@@ -30,6 +30,12 @@ using answered = decltype(lexec::write_env(lexec::read_env(answer), lexec::prop{
 static_assert(lexec::is_sender_in_v<answered>);
 static_assert(std::is_same_v<completion_signatures_of_t<answered>, completion_signatures<set_value_t(int const &)>>);
 
+// A non-forwarding answer supplied only by the receiver cannot satisfy the child.
+using unanswered = decltype(lexec::write_env(lexec::read_env(answer), lexec::env<>{}));
+using answer_env = lexec::prop<answer_t, int>;
+static_assert(not lexec::is_sender_in_v<unanswered, answer_env>);
+static_assert(not lexec::is_sender_in_v<unanswered, answer_env const &>);
+
 // The child's completions are the write_env's.
 static_assert(std::is_same_v<completion_signatures_of_t<decltype(lexec::write_env(lexec_test::value_or_stopped_sender{},
                                                                                   lexec::prop{answer, 1}))>,
@@ -67,7 +73,22 @@ TEST_CASE("the innermost written environment shadows the outer ones") {
     CHECK(std::get<0>(*lexec::sync_wait(sender)) == 1);
 }
 
-TEST_CASE("the receiver's environment stays visible behind the written one") {
+TEST_CASE("only forwarding queries cross another write_env") {
+    auto source = lexec::inplace_stop_source{};
+    source.request_stop();
+    auto const outer = lexec::env{lexec::prop{answer, 7}, lexec::prop{lexec::get_stop_token, source.get_token()},
+                                  lexec::prop{lexec::get_allocator, std::allocator<int>{}}};
+    auto const read = lexec::read_env([](auto const &env) noexcept {
+        static_assert(std::is_same_v<decltype(lexec::get_allocator(env)), std::allocator<int> const &>);
+        return not std::is_invocable_v<answer_t, decltype(env)> and lexec::get_stop_token(env).stop_requested();
+    });
+    auto const nested = read | lexec::write_env(lexec::env<>{}) | lexec::write_env(outer);
+    auto const result = lexec::sync_wait(nested);
+    REQUIRE(result.has_value());
+    CHECK(std::get<0>(*result));
+}
+
+TEST_CASE("the receiver's scheduler stays visible behind the written environment") {
     auto const result = lexec::sync_wait(lexec::write_env(lexec::read_env(lexec::get_scheduler), lexec::prop{answer, 1}));
     static_assert(
         std::is_same_v<std::remove_const_t<decltype(result)>, std::optional<std::tuple<lexec::detail::run_loop_scheduler>>>);

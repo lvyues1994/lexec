@@ -61,34 +61,33 @@ prop(Query, Value) -> prop<Query, Value>;
 
 namespace detail {
 
-template <class Query, class ArgList, class... Envs>
-struct first_env_with_query;
+// [exec.env] checks the constraint with Query(), but selects the first
+// subobject that accepts the named (lvalue) tag.
+template <class Env, class Query, class... Args>
+using env_query_t = decltype(std::declval<Env const &>().query(Query(), std::declval<Args>()...));
 
-template <class Query, class... Args, class... Envs>
-struct first_env_with_query<Query, type_list<Args...>, Envs...> {
-    static constexpr std::size_t find() noexcept {
-        constexpr bool found[] = {has_query_v<Envs const &, Query, Args...>..., true};
-        auto index = std::size_t{0};
-        while (not found[index]) {
-            ++index;
-        }
-        return index;
-    }
-
-    static constexpr std::size_t value = find();
+template <std::size_t I, class Env, class Query, class... Args>
+struct env_query_match : std::bool_constant<has_query_v<Env const &, Query &, Args...>> {
+    static constexpr std::size_t index = I;
 };
 
-template <class Query, class ArgList, class... Envs>
-inline constexpr std::size_t first_env_with_query_v = first_env_with_query<Query, ArgList, Envs...>::value;
-
-template <class Query, class ArgList, class... Envs>
-using enable_env_query_t = std::enable_if_t<(first_env_with_query_v<Query, ArgList, Envs...> < sizeof...(Envs))>;
+template <class Query, class... Args, class... Envs, std::size_t... Is>
+constexpr std::size_t first_env_with_query(type_list<Envs...>, std::index_sequence<Is...>) noexcept {
+    // Short-circuit shadowed queries without a constexpr call per environment.
+    using first = std::disjunction<env_query_match<Is, Envs, Query, Args...>...>;
+    if constexpr (first::value and std::disjunction_v<detector<void, env_query_t, Envs, Query, Args...>...>) {
+        return first::index;
+    }
+    return sizeof...(Envs);
+}
 
 } // namespace detail
 
 // Joins environments; a query is answered by the first environment that supports it.
 template <class... Envs>
 struct env {
+    detail::tuple<Envs...> envs;
+
     constexpr explicit env(Envs... envs_) noexcept((std::is_nothrow_move_constructible_v<Envs> and ...))
         : envs{{static_cast<Envs &&>(envs_)}...} {}
 
@@ -98,13 +97,14 @@ struct env {
     explicit env(std::in_place_t, Make const &...make) noexcept(noexcept(detail::tuple<Envs...>{{make()}...}))
         : envs{{make()}...} {}
 
-    template <class Query, class... Args, class = detail::enable_env_query_t<Query, detail::type_list<Args...>, Envs...>>
-    constexpr decltype(auto) query(Query query_tag, Args &&...args) const noexcept {
-        constexpr auto index = detail::first_env_with_query_v<Query, detail::type_list<Args...>, Envs...>;
-        return detail::get<index>(envs).query(query_tag, static_cast<Args &&>(args)...);
+    template <class Query, class... Args,
+              std::size_t I = detail::first_env_with_query<Query, Args...>(detail::type_list<Envs...>{},
+                                                                          std::index_sequence_for<Envs...>{}),
+              std::enable_if_t<(I < sizeof...(Envs)), int> = 0>
+    constexpr decltype(auto) query(Query query_tag, Args &&...args) const
+        noexcept(noexcept(detail::get<I>(envs).query(query_tag, static_cast<Args &&>(args)...))) {
+        return detail::get<I>(envs).query(query_tag, static_cast<Args &&>(args)...);
     }
-
-    detail::tuple<Envs...> envs;
 };
 
 template <>
@@ -144,14 +144,21 @@ template <class Env>
 using stored_env_t = std::conditional_t<std::is_lvalue_reference_v<Env>, std::remove_reference_t<Env> const &,
                                         remove_cvref_t<Env>>;
 
+// A by-value wrapper must accept the original query and be able to pass
+// its named tag on. It must not enable a query that only accepts Tag&.
+template <class Env, class Query, class... Args>
+inline constexpr bool can_relay_query_v =
+    has_query_v<Env const &, Query, Args...> and has_query_v<Env const &, Query &, Args...>;
+
 // Exposes only the forwarding queries of the wrapped environment.
 template <class Env>
 struct fwd_env {
     Env base;
 
     template <class Query, class... Args,
-              class = std::enable_if_t<is_forwarding_query_v<Query> and has_query_v<Env const &, Query, Args...>>>
-    constexpr decltype(auto) query(Query query_tag, Args &&...args) const noexcept {
+              class = std::enable_if_t<is_forwarding_query_v<Query> and can_relay_query_v<Env, Query, Args...>>>
+    constexpr decltype(auto) query(Query query_tag, Args &&...args) const
+        noexcept(noexcept(base.query(query_tag, static_cast<Args &&>(args)...))) {
         return base.query(query_tag, static_cast<Args &&>(args)...);
     }
 };
@@ -205,12 +212,13 @@ constexpr auto join_fwd_env(First const &first, T const &obj) noexcept {
 // Answers every query of an environment that outlives it, without copying it.
 template <class Env>
 struct env_ref {
-    template <class Query, class... Args, class = std::enable_if_t<has_query_v<Env const &, Query, Args...>>>
-    constexpr decltype(auto) query(Query query_tag, Args &&...args) const noexcept {
+    Env const *target;
+
+    template <class Query, class... Args, class = std::enable_if_t<can_relay_query_v<Env, Query, Args...>>>
+    constexpr decltype(auto) query(Query query_tag, Args &&...args) const
+        noexcept(noexcept(target->query(query_tag, static_cast<Args &&>(args)...))) {
         return target->query(query_tag, static_cast<Args &&>(args)...);
     }
-
-    Env const *target;
 };
 
 } // namespace detail
