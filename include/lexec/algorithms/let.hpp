@@ -212,12 +212,21 @@ struct let_completion_domain<SetTag, Tag, Fn, Child, Env, std::void_t<completion
 };
 
 // let completes where the second sender for its channel does, and, for the channels it
-// passes through, where its predecessor does.
+// passes through, where its predecessor does. It calls its function where the
+// predecessor completes with SetTag, so it is customized there, if the predecessor names
+// it (cplusplus/sender-receiver#380).
 template <class SetTag, class Fn, class Child>
 struct let_attrs {
     template <class Tag, class Env, std::enable_if_t<is_completion_tag_v<Tag>, int> = 0>
     constexpr auto query(get_completion_domain_t<Tag>, Env &&) const noexcept ->
         typename let_completion_domain<SetTag, Tag, Fn, Child, Env>::type {
+        return {};
+    }
+
+    template <class Tag, class... Env, std::enable_if_t<std::is_void_v<Tag>, int> = 0,
+              class Domain = remove_cvref_t<decltype(get_completion_domain<SetTag>(
+                  std::declval<env_of_t<Child>>(), std::declval<fwd_env_t<Env>>()...))>>
+    constexpr Domain query(get_completion_domain_t<Tag>, Env &&...) const noexcept {
         return {};
     }
 };

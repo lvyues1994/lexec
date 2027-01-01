@@ -198,7 +198,10 @@ struct get_domain_t {
 };
 
 // The domain where a sender completes with Tag; get_completion_domain<> asks for the
-// domain used to dispatch algorithm customizations.
+// domain used to dispatch algorithm customizations. That domain is where an algorithm
+// does its work, so it is not forwarded: the draft makes the query a forwarding one only
+// for a completion tag, and an adaptor that forwarded its child's would be customized
+// where its child's work is done (cplusplus/sender-receiver#380).
 template <class Tag>
 struct get_completion_domain_t {
     static_assert(std::is_void_v<Tag> or detail::is_completion_tag_v<Tag>,
@@ -210,7 +213,7 @@ struct get_completion_domain_t {
         return Domain{};
     }
 
-    static constexpr bool query(forwarding_query_t) noexcept { return true; }
+    static constexpr bool query(forwarding_query_t) noexcept { return not std::is_void_v<Tag>; }
 };
 
 inline constexpr get_domain_t get_domain{};
@@ -266,6 +269,28 @@ struct inline_attrs {
     template <class Tag, class Env, std::enable_if_t<is_one_of_v<Tag, Tags...>, int> = 0>
     constexpr auto query(get_completion_domain_t<Tag>, Env const &env) const noexcept {
         return get_domain(env);
+    }
+};
+
+// Attributes of an algorithm whose work is done where its child completes with SetTag:
+// it is customized in the domain the child names for that (cplusplus/sender-receiver#380).
+// Every other query is the child's.
+template <class SetTag, class Attrs>
+struct work_domain_attrs {
+    Attrs attrs;
+
+    template <class Tag, class... Env, std::enable_if_t<std::is_void_v<Tag>, int> = 0>
+    constexpr auto query(get_completion_domain_t<Tag>, Env &&...env) const noexcept
+        -> decltype(get_completion_domain<SetTag>(attrs, static_cast<Env &&>(env)...)) {
+        return {};
+    }
+
+    template <class Query, class... Args,
+              std::enable_if_t<not std::is_same_v<Query, get_completion_domain_t<void>>, int> = 0,
+              std::enable_if_t<can_relay_query_v<Attrs, Query, Args...>, int> = 0>
+    constexpr decltype(auto) query(Query query_tag, Args &&...args) const
+        noexcept(noexcept(attrs.query(query_tag, static_cast<Args &&>(args)...))) {
+        return attrs.query(query_tag, static_cast<Args &&>(args)...);
     }
 };
 

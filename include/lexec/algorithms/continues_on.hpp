@@ -59,7 +59,8 @@ struct sched_attrs {
 // which is started after any of the predecessor's completions, completing that way, or,
 // for an error, from storing the predecessor's values. As for starts_on, such a channel
 // names a completion scheduler only when one of the predecessor's channels leads to it,
-// and its domain is the common one of all that do. Only those queries compute completion
+// and its domain is the common one of all that do. Only those queries, and the one for
+// where it does its work when the predecessor names no value domain, compute completion
 // signatures.
 template <class Sch, class Child>
 struct same_thread_attrs {
@@ -134,6 +135,25 @@ struct same_thread_attrs {
     template <class Tag, class Env,
               std::enable_if_t<std::conjunction_v<is_error_or_stopped<Tag>, channel_has_domain<Tag, Env>>, int> = 0>
     constexpr auto query(get_completion_domain_t<Tag>, Env &&) const noexcept -> channel_domain_t<Tag, Env> {
+        return {};
+    }
+
+    // Its work, the schedule, is done where the predecessor completes: where its values
+    // do, as for any adaptor, or else where its errors and stops do, so that it is still
+    // customized there without values (cplusplus/sender-receiver#380).
+    template <class Tag, class Env>
+    using channel_domain_or_unknown_t = detected_or_t<indeterminate_domain<>, channel_domain_t, Tag, Env>;
+
+    template <class Env>
+    struct answers_work_domain
+        : std::conjunction<std::negation<std::is_invocable<get_completion_domain_t<set_value_t>, pred_attrs const &, Env>>,
+                           std::disjunction<channel_has_domain<set_error_t, Env>, channel_has_domain<set_stopped_t, Env>>> {};
+
+    template <class Tag, class Env,
+              std::enable_if_t<std::conjunction_v<std::is_void<Tag>, answers_work_domain<Env>>, int> = 0>
+    constexpr auto query(get_completion_domain_t<Tag>, Env &&) const noexcept
+        -> known_domain_t<common_domain_t<channel_domain_or_unknown_t<set_error_t, Env>,
+                                          channel_domain_or_unknown_t<set_stopped_t, Env>>> {
         return {};
     }
 

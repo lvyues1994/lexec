@@ -225,6 +225,14 @@ struct starts_on_attrs {
         return attrs.query(q);
     }
 
+    // starts_on's work is to start its child on sch, so it is customized in sch's domain
+    // (cplusplus/sender-receiver#380).
+    template <class Tag, class... Env, std::enable_if_t<std::is_void_v<Tag>, int> = 0>
+    constexpr auto query(get_completion_domain_t<Tag>, Env &&...env) const noexcept
+        -> decltype(get_completion_domain<set_value_t>(sch, static_cast<Env &&>(env)...)) {
+        return {};
+    }
+
     template <class Query, class... Args, std::enable_if_t<not is_completion_query_v<Query>, int> = 0>
     constexpr auto query(Query q, Args &&...args) const noexcept(noexcept(attrs.query(q, static_cast<Args &&>(args)...)))
         -> decltype(attrs.query(q, static_cast<Args &&>(args)...)) {
@@ -388,8 +396,18 @@ struct on_attrs {
                                             lowers_nothrow<Env>>> {};
 
     template <class Query, class Env>
-    using answers = std::conjunction<std::bool_constant<is_completion_query_v<Query>>,
-                                     std::disjunction<answered_by_return<Query, Env>, answered_by_lowering<Query, Env>>>;
+    using answers =
+        std::conjunction<std::bool_constant<is_completion_query_v<Query> and
+                                            not(is_scheduler_v<Data> and std::is_same_v<Query, get_completion_domain_t<void>>)>,
+                         std::disjunction<answered_by_return<Query, Env>, answered_by_lowering<Query, Env>>>;
+
+    // on(sch, sndr) is customized where its work is done, on sch (cplusplus/sender-receiver#355).
+    template <class Tag, class... Env, bool Transfers = is_scheduler_v<Data>,
+              std::enable_if_t<std::is_void_v<Tag> and Transfers, int> = 0>
+    constexpr auto query(get_completion_domain_t<Tag>, Env &&...env) const noexcept
+        -> decltype(get_completion_domain<set_value_t>(*data, static_cast<Env &&>(env)...)) {
+        return {};
+    }
 
     // Domains are only computed, so nothing is lowered to answer for them.
     template <class Query, class Env, std::enable_if_t<answers<Query, Env>::value, int> = 0>

@@ -5,6 +5,59 @@
 #include <memory>
 #include <type_traits>
 
+namespace domain_test {
+
+// Outside the anonymous namespace: environments that name these are used by functions
+// that are declared only.
+struct work_domain {
+    template <class Sndr, class Env, std::enable_if_t<std::is_same_v<lexec::tag_of_t<Sndr>, lexec::starts_on_t>, int> = 0>
+    auto transform_sender(lexec::set_value_t, Sndr &&, Env const &) const noexcept {
+        return lexec::just(42);
+    }
+};
+
+// Says where it does its work only in an environment with an allocator.
+struct allocator_work_attrs {
+    template <class Env>
+    auto query(lexec::get_completion_domain_t<void>, Env const &) const noexcept {
+        static_assert(std::is_invocable_v<lexec::get_allocator_t, Env const &>);
+        return work_domain{};
+    }
+
+    template <class Env>
+    lexec::default_domain query(lexec::get_completion_domain_t<lexec::set_value_t>, Env const &) const noexcept {
+        return {};
+    }
+};
+
+struct allocator_work_sender {
+    using sender_concept = lexec::sender_t;
+    using completion_signatures = lexec::completion_signatures<lexec::set_value_t()>;
+
+    allocator_work_attrs get_env() const noexcept { return {}; }
+
+    template <class Rcvr>
+    auto connect(Rcvr rcvr) const noexcept {
+        return lexec::connect(lexec::just(), std::move(rcvr));
+    }
+};
+
+struct away_domain {};
+
+template <class Domain>
+struct domain_named_scheduler {
+    using scheduler_concept = lexec::scheduler_t;
+
+    auto schedule() const noexcept { return lexec::schedule(lexec::inline_scheduler{}); }
+    Domain query(lexec::get_completion_domain_t<lexec::set_value_t>) const noexcept { return {}; }
+    bool operator==(domain_named_scheduler const &) const noexcept { return true; }
+    bool operator!=(domain_named_scheduler const &) const noexcept { return false; }
+};
+using work_scheduler = domain_named_scheduler<work_domain>;
+using away_scheduler = domain_named_scheduler<away_domain>;
+
+} // namespace domain_test
+
 namespace {
 
 using lexec::default_domain;
@@ -96,6 +149,86 @@ static_assert(std::is_same_v<lexec::common_domain_t<lexec::indeterminate_domain<
 
 // Without the environment it will be started in, an inline sender cannot tell where it completes.
 static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<set_value_t>, just_attrs>);
+
+// An algorithm is customized where it does its work (cplusplus/sender-receiver#355, #380):
+// on(sch, sndr) and starts_on on sch, let and upon_error where their predecessor completes
+// as they handle, and continues_on on its scheduler even without values. An adaptor is not
+// customized where its child does its work.
+using domain_test::away_domain;
+using domain_test::away_scheduler;
+using domain_test::work_domain;
+using domain_test::work_scheduler;
+
+using run_loop_start = lexec::prop<lexec::get_start_scheduler_t, run_loop_scheduler>;
+template <class Sndr>
+using dispatch_domain_t =
+    decltype(lexec::get_completion_domain<>(std::declval<lexec::env_of_t<Sndr>>(), std::declval<run_loop_start>()));
+template <class Sndr>
+using value_domain_t =
+    decltype(lexec::get_completion_domain<set_value_t>(std::declval<lexec::env_of_t<Sndr>>(), std::declval<run_loop_start>()));
+
+using round_trip = decltype(lexec::on(work_scheduler{}, lexec::just()));
+static_assert(std::is_same_v<dispatch_domain_t<round_trip>, work_domain>);
+static_assert(std::is_same_v<value_domain_t<round_trip>, default_domain>);
+
+using work_start = decltype(lexec::starts_on(work_scheduler{}, lexec::just() | lexec::continues_on(away_scheduler{})));
+static_assert(std::is_same_v<dispatch_domain_t<work_start>, work_domain>);
+static_assert(std::is_same_v<value_domain_t<work_start>, away_domain>);
+static_assert(std::is_same_v<lexec::detail::remove_cvref_t<decltype(lexec::transform_sender(
+                                 std::declval<work_start>(), std::declval<run_loop_start>()))>,
+                             decltype(lexec::just(42))>);
+[[maybe_unused]] auto const keep_going = []() noexcept {};
+static_assert(std::is_same_v<dispatch_domain_t<decltype(std::declval<work_start>() | lexec::then(keep_going))>, away_domain>);
+
+[[maybe_unused]] auto const go_away = []() noexcept { return lexec::just() | lexec::continues_on(away_scheduler{}); };
+using work_let = decltype(lexec::just() | lexec::continues_on(work_scheduler{}) | lexec::let_value(go_away));
+static_assert(std::is_same_v<dispatch_domain_t<work_let>, work_domain>);
+static_assert(std::is_same_v<value_domain_t<work_let>, away_domain>);
+
+[[maybe_unused]] auto const recover_zero = [](int) noexcept { return 0; };
+using work_upon_error =
+    decltype(lexec::starts_on(work_scheduler{}, lexec::just_error(1)) | lexec::upon_error(recover_zero));
+static_assert(std::is_same_v<dispatch_domain_t<work_upon_error>, work_domain>);
+
+static_assert(std::is_same_v<dispatch_domain_t<decltype(lexec::just_error(1) | lexec::continues_on(work_scheduler{}))>,
+                             work_domain>);
+
+// The query is not forwarded, so an adaptor's child is not even asked: one that could not
+// answer in this environment does not keep then from being customized where its values
+// complete.
+using domain_test::allocator_work_sender;
+using then_allocator_work = decltype(lexec::then(allocator_work_sender{}, keep_going));
+static_assert(std::is_same_v<decltype(lexec::get_completion_domain<>(std::declval<lexec::env_of_t<then_allocator_work>>(),
+                                                                     lexec::env<>{})),
+                             default_domain>);
+
+// A same-thread destination does its work where the predecessor completes: without values,
+// where its errors happen.
+using work_start_env = lexec::prop<lexec::get_start_scheduler_t, work_scheduler>;
+using error_inline = decltype(lexec::just_error(1) | lexec::continues_on(lexec::inline_scheduler{}));
+static_assert(std::is_same_v<decltype(lexec::get_completion_domain<>(std::declval<lexec::env_of_t<error_inline>>(),
+                                                                     std::declval<work_start_env>())),
+                             work_domain>);
+
+// when_all completes where its children complete, not where they do their work, and it is
+// customized where its values complete. Its errors can follow any completion of any child,
+// and once a stop was requested before it starts, it completes with stopped right there.
+template <class Tag, class Sndr, class Env>
+using completion_domain_in =
+    decltype(lexec::get_completion_domain<Tag>(std::declval<lexec::env_of_t<Sndr>>(), std::declval<Env>()));
+using joined_trip = decltype(lexec::when_all(std::declval<round_trip>()));
+static_assert(std::is_same_v<value_domain_t<joined_trip>, default_domain>);
+static_assert(std::is_same_v<dispatch_domain_t<joined_trip>, default_domain>);
+using joined_work = decltype(lexec::when_all(std::declval<work_start>(),
+                                             lexec::starts_on(work_scheduler{}, lexec::just_error(1))));
+static_assert(std::is_same_v<value_domain_t<joined_work>, away_domain>);
+static_assert(std::is_same_v<completion_domain_in<set_error_t, joined_work, run_loop_start>,
+                             lexec::indeterminate_domain<away_domain, work_domain>>);
+using joined_start = decltype(lexec::when_all(lexec::starts_on(work_scheduler{}, lexec::just())));
+using stoppable_start = lexec::env<run_loop_start, lexec::prop<lexec::get_stop_token_t, lexec::inplace_stop_token>>;
+static_assert(std::is_same_v<completion_domain_in<lexec::set_stopped_t, joined_start, run_loop_start>, work_domain>);
+static_assert(std::is_same_v<completion_domain_in<lexec::set_stopped_t, joined_start, stoppable_start>,
+                             lexec::indeterminate_domain<default_domain, work_domain>>);
 
 } // namespace
 

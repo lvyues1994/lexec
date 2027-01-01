@@ -155,8 +155,9 @@ template <class Env>
 struct fwd_env {
     Env base;
 
-    template <class Query, class... Args,
-              class = std::enable_if_t<is_forwarding_query_v<Query> and can_relay_query_v<Env, Query, Args...>>>
+    // Two parameters, so that a query that is not forwarded is not even asked of base.
+    template <class Query, class... Args, class = std::enable_if_t<is_forwarding_query_v<Query>>,
+              class = std::enable_if_t<can_relay_query_v<Env, Query, Args...>>>
     constexpr decltype(auto) query(Query query_tag, Args &&...args) const
         noexcept(noexcept(base.query(query_tag, static_cast<Args &&>(args)...))) {
         return base.query(query_tag, static_cast<Args &&>(args)...);

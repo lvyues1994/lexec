@@ -271,13 +271,35 @@ struct when_all_state<Sndr, Rcvr, std::index_sequence<Is...>> {
     stop_callback_type on_stop;
 };
 
-// when_all completes wherever its last child does, with whatever that child completed with.
+template <class Child, class Tag, class Env>
+using when_all_child_domain_t =
+    typename completion_domain_or_unknown<env_of_t<Child const &>, Tag, when_all_child_env_t<Env>>::type;
+
+// Once a stop was requested before it starts, when_all completes with stopped where it is
+// started.
+template <class Tag, class Env>
+using when_all_start_domain_t =
+    std::conditional_t<std::is_same_v<Tag, set_stopped_t> and is_stoppable_env_v<Env>,
+                       remove_cvref_t<decltype(get_domain(std::declval<Env const &>()))>, indeterminate_domain<>>;
+
+// when_all completes where the last of its children to complete does: with values only
+// after every child did, and with an error or stopped after any completion of any child.
+// Its work is done where its values complete, so get_completion_domain<> falls back to
+// that (cplusplus/sender-receiver#380).
 template <class... Children>
 struct when_all_attrs {
-    template <class Tag, class Env>
+    template <class Env>
+    constexpr auto query(get_completion_domain_t<set_value_t>, Env &&) const noexcept
+        -> known_domain_t<common_domain_t<when_all_child_domain_t<Children, set_value_t, Env>...>> {
+        return {};
+    }
+
+    template <class Tag, class Env, std::enable_if_t<is_one_of_v<Tag, set_error_t, set_stopped_t>, int> = 0>
     constexpr auto query(get_completion_domain_t<Tag>, Env &&) const noexcept
-        -> known_domain_t<common_domain_t<typename completion_domain_or_unknown<
-            env_of_t<Children const &>, void, when_all_child_env_t<Env>>::type...>> {
+        -> known_domain_t<common_domain_t<when_all_start_domain_t<Tag, Env>,
+                                          when_all_child_domain_t<Children, set_value_t, Env>...,
+                                          when_all_child_domain_t<Children, set_error_t, Env>...,
+                                          when_all_child_domain_t<Children, set_stopped_t, Env>...>> {
         return {};
     }
 };

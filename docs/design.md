@@ -91,7 +91,7 @@ struct my_sender {
 
 签名依赖环境的 sender 声明 `template <class Self, class... Env> static auto get_completion_signatures() -> completion_signatures<...>;`，只有声明，供 `decltype` 使用。
 
-`transform_sender(sndr, env)` 先在完成域做 `set_value_t` 变换，再把实际结果交给启动域做 `start_t` 变换。每步优先用域的定制，否则用算法标签的定制。命中就调用一次，哪怕只把 `just(1)` 换成同型的 `just(42)`，或返回另一个对象的引用。忽略 cv/ref 后同型就结束**当前阶段**；异型则在本阶段继续，完成域随新 sender 重查，启动域由环境决定。
+`transform_sender(sndr, env)` 先在完成域做 `set_value_t` 变换，再把实际结果交给启动域做 `start_t` 变换。这里的完成域是 `get_completion_domain<>`，即算法做事的地方，默认是它成功完成的域；`on(sch, sndr)`、`starts_on` 取 `sch` 的域，`let_*`、`upon_error`、`upon_stopped` 取前驱以其处理的方式完成时的域（cplusplus/sender-receiver#355、#380）。这个查询不转发，适配器也不向子任务询问它：适配器不会因为子任务在别处做事就到那里找定制。每步优先用域的定制，否则用算法标签的定制。命中就调用一次，哪怕只把 `just(1)` 换成同型的 `just(42)`，或返回另一个对象的引用。忽略 cv/ref 后同型就结束**当前阶段**；异型则在本阶段继续，完成域随新 sender 重查，启动域由环境决定。
 
 带环境的完成签名和 `connect` 都按最终结果的类型和引用类别分派。`connect` 在中间临时量销毁前连接；公开变换只在左值输入且全程通过引用传递时才返回左值引用。`noexcept` 计入所有命中的步骤，以及公开返回值所需的复制或移动。
 
@@ -170,7 +170,7 @@ struct then_op {
 
 `starts_on(sch, child)` 改变的是子任务的启动位置，不保证子任务也在那里完成。它的完成属性按完成的来源推导：成功完成来自子任务，在降级后的 `let_value` 给子任务的环境中询问，其中 `sch` 是启动调度器，域也是 `sch` 的；错误和停止完成还可能来自最初的调度操作（在转发环境中询问），错误完成也可能来自移动或连接子任务时抛出的异常（位于调度成功完成处）。完成域取各来源的公共域；只有单一来源的通道才报告完成调度器，因为同类型的两个调度器可以是不同的实例。只有错误和停止通道的查询需要计算完成签名，询问成功完成调度器时不会在缺少接收者查询的环境中实例化子任务的连接。
 
-`let` 给第二个 sender 的 `SCHED-ENV` 与草案一致，只回答 `get_start_scheduler` 和 `get_domain`：它改变的是启动调度器，当前调度器 `get_scheduler` 仍来自接收者，`starts_on` 的子任务也一样。它以调度器自己回答的域为 `get_domain`，否则取调度器在接收者转发环境中的成功完成域，询问时隐藏该环境的调度器和域（`HIDE-SCHED`，cplusplus/sender-receiver#379），调度器什么都不说时为 `default_domain`，外层命名的域不会透到它旁边。前驱不报告该通道的完成调度器时（`let-env` 的第 2、3 种情况），第二个 sender 是在前驱完成的地方启动的，不是 `let` 操作启动的地方，所以接收者的启动调度器和域都不透给它，第 2 种情况只给出前驱的完成域；接收者的当前调度器仍然透过（cplusplus/sender-receiver#378）。`continues_on` 的调度操作同样在前驱完成处启动，其环境也不含接收者的启动调度器和域。若 `continues_on` 的目标是 `inline_scheduler` 或 `trampoline_scheduler`，调度操作在前驱完成的地方启动并就地完成，不会切回外层的启动线程。所以成功完成的调度器和域都取前驱的；前驱不说时它也不回答，不以目标调度器本身作答，否则所答调度器的域取自环境，可能与前驱报告的完成域不一致。错误和停止通道按来源推导：来源是前驱以同样方式完成；调度本身也可能这样完成时（例如有可停止的 stop token 时 trampoline 可能停止），是前驱任一方式的完成；对错误，还有保存前驱的值时可能抛出的异常。与 `starts_on` 一样，只有一个来源时才报告完成调度器，完成域取各来源的共同域；这些查询会计算前驱的完成签名。目标是其它调度器时，前驱的错误要等调度完成后才送达，调度本身也可能在未指定的执行代理上失败，所以 `continues_on` 不转发前驱关于错误完成位置的回答。
+`let` 给第二个 sender 的 `SCHED-ENV` 与草案一致，只回答 `get_start_scheduler` 和 `get_domain`：它改变的是启动调度器，当前调度器 `get_scheduler` 仍来自接收者，`starts_on` 的子任务也一样。它以调度器自己回答的域为 `get_domain`，否则取调度器在接收者转发环境中的成功完成域，询问时隐藏该环境的调度器和域（`HIDE-SCHED`，cplusplus/sender-receiver#379），调度器什么都不说时为 `default_domain`，外层命名的域不会透到它旁边。前驱不报告该通道的完成调度器时（`let-env` 的第 2、3 种情况），第二个 sender 是在前驱完成的地方启动的，不是 `let` 操作启动的地方，所以接收者的启动调度器和域都不透给它，第 2 种情况只给出前驱的完成域；接收者的当前调度器仍然透过（cplusplus/sender-receiver#378）。`continues_on` 的调度操作同样在前驱完成处启动，其环境也不含接收者的启动调度器和域。若 `continues_on` 的目标是 `inline_scheduler` 或 `trampoline_scheduler`，调度操作在前驱完成的地方启动并就地完成，不会切回外层的启动线程。所以成功完成的调度器和域都取前驱的；前驱不说时它也不回答，不以目标调度器本身作答，否则所答调度器的域取自环境，可能与前驱报告的完成域不一致。它做事的地方同样是前驱完成处：有成功完成的域时在那里定制，前驱没有成功完成的域时，取错误和停止完成的共同域（cplusplus/sender-receiver#380 要求没有成功完成时也能找到定制）。错误和停止通道按来源推导：来源是前驱以同样方式完成；调度本身也可能这样完成时（例如有可停止的 stop token 时 trampoline 可能停止），是前驱任一方式的完成；对错误，还有保存前驱的值时可能抛出的异常。与 `starts_on` 一样，只有一个来源时才报告完成调度器，完成域取各来源的共同域；这些查询会计算前驱的完成签名。目标是其它调度器时，前驱的错误要等调度完成后才送达，调度本身也可能在未指定的执行代理上失败，所以 `continues_on` 不转发前驱关于错误完成位置的回答。
 
 不用就不付费：
 
@@ -228,7 +228,7 @@ struct then_op {
 - `sync_wait_with_variant` 把值直接构造进结果的 variant，每个值只移动一次；标准写成先 `into_variant` 再 `sync_wait`，再把 variant 移出来，要多移动两次整个 variant。返回类型、停止与错误的处理与标准相同。
 - `then` / `upon_error` / `upon_stopped` 直接调用函数对象，暂不支持成员指针；标准使用 `std::invoke`。
 - 没有域或标签定制时，`connect` 直接连接原 sender；标准的 `default_domain` 会先把右值 sender 移动成一个新值（LWG4368），这里为零拷贝省掉这次移动。公开的 `transform_sender` 仍对右值返回新值，对左值返回原引用。
-- `let_*` 和 `when_all` 对任何完成标签都报告同一个完成 domain（`let_*` 为各个第二 sender 与透传通道的公共 domain，`when_all` 为各子 sender 的公共 domain），没有信息时报告 `default_domain`；标准按完成标签分别计算。
+- `let_*` 和 `when_all` 按完成标签分别报告完成 domain，但不检查该标签的完成是否真会发生；`when_all` 的成功完成取各子 sender 成功完成的公共 domain，错误和停止取各子 sender 所有完成方式的公共 domain。没有信息时报告 `default_domain`；标准在没有该标签的完成时不可查询。
 - `default_domain::apply_sender`，以及 `sync_wait` / `sync_wait_with_variant` 按 domain 分派，尚未实现。
 - 计数作用域的 `join()`：接收者环境没有 `get_start_scheduler` 时，在结束最后一个关联的线程上直接完成；标准此时不能连接。
 - `spawn_future`：交付遵循 C++26 工作草案 `[exec.spawn.future]` §9–14。只有消费和转发 `request_stop()` 返回后的停止尝试都先于任务完成，消费者才提前收到 `set_stopped`；否则交付任务的实际结果（值、错误或任务自身的停止）。提前结束消费时，这里仍保留共享状态和作用域关联，直到任务实际完成。

@@ -92,6 +92,17 @@ struct then_impls : default_impls {
     template <class Self, class... Env>
     using completions = typename then_completions<SetTag, data_of_t<Self>, child_completions_t<Self, 0, Env...>>::type;
 
+    // upon_error and upon_stopped call their function where the child completes with
+    // SetTag, so they are customized there; then, where its value completions happen.
+    template <class Fn, class Child>
+    static constexpr auto get_attrs(Fn const &, Child const &child) noexcept {
+        if constexpr (std::is_same_v<SetTag, set_value_t>) {
+            return detail::get_fwd_env(child);
+        } else {
+            return work_domain_attrs<SetTag, fwd_env_t<env_of_t<Child const &>>>{detail::get_fwd_env(child)};
+        }
+    }
+
     using default_impls::complete;
 
     template <class Index, class Fn, class Rcvr, class... Args>
