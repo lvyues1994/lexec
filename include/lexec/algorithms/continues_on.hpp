@@ -369,16 +369,37 @@ struct schedule_from_t {
 
 inline constexpr schedule_from_t schedule_from{};
 
+namespace detail {
+
+// MSVC constructs a prvalue in place even in a [[msvc::no_unique_address]] member that it lays
+// out at the end of the enclosing object, as it does an empty schedule_from sender after a
+// non-empty scheduler; initializing the sender's empty members then writes a byte past the
+// object (C4789). There continues_on moves the schedule_from sender in, which copies nothing of
+// an empty one.
+#if defined(_MSC_VER) && !defined(__clang__)
+inline constexpr bool moves_schedule_from_in = true;
+#else
+inline constexpr bool moves_schedule_from_in = false;
+#endif
+
+} // namespace detail
+
 // Completes on the scheduler's execution resource with the results of the sender,
 // which move once into the operation while the scheduler runs.
 struct continues_on_t {
     template <class Sndr, class Sch, std::enable_if_t<is_sender_v<Sndr> and is_scheduler_v<Sch>, int> = 0>
     constexpr auto operator()(Sndr &&sndr, Sch &&sch) const
         noexcept(std::is_nothrow_constructible_v<std::decay_t<Sch>, Sch> and
-                 std::is_nothrow_constructible_v<std::decay_t<Sndr>, Sndr>)
+                 std::is_nothrow_constructible_v<std::decay_t<Sndr>, Sndr> and
+                 (not detail::moves_schedule_from_in or std::is_nothrow_move_constructible_v<std::decay_t<Sndr>>))
             -> detail::basic_sender<continues_on_t, std::decay_t<Sch>,
                                     detail::basic_sender<schedule_from_t, detail::no_data, std::decay_t<Sndr>>> {
-        return {static_cast<Sch &&>(sch), {{schedule_from(static_cast<Sndr &&>(sndr))}}};
+        if constexpr (detail::moves_schedule_from_in) {
+            auto from = schedule_from(static_cast<Sndr &&>(sndr));
+            return {static_cast<Sch &&>(sch), {{static_cast<decltype(from) &&>(from)}}};
+        } else {
+            return {static_cast<Sch &&>(sch), {{schedule_from(static_cast<Sndr &&>(sndr))}}};
+        }
     }
 
     template <class Sch, std::enable_if_t<is_scheduler_v<Sch>, int> = 0>

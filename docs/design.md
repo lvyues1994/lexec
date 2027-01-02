@@ -244,12 +244,24 @@ struct then_op {
 - `task_scheduler` 的后端用所持调度器的 `bulk_chunked` / `bulk_unchunked` 运行 bulk 作业，分块由那个调度器决定；草案写成 `bulk(just-sndr-like, par, num_chunks, fn)`，由后端选定等长的块。
 - `as_awaitable` 的 awaiter 经 co2 的完成通道报告错误（`co2::Error`），不在 `await_resume` 里重新抛出 `exception_ptr`；promise 有 `return_stopped()` 时停止也经这条通道，只有 `unhandled_stopped()` 的 promise 才按草案处理停止。被等待的左值 sender 先复制一份，草案直接连接这个左值。
 - `coro::as_sender(awaitable)` 按 awaitable 本身等待，不经过 promise 的 `await_transform`（草案的 with-await-transform），所以完成签名与接收者无关。
+- `task` 的协程体接不住它等待的操作的错误：co2 的挂起点不能写在 `try` 里。错误直接结束 task：能转换成 `error_types` 中唯一一项时以那个类型完成，否则在开启异常且 `error_types` 含 `exception_ptr` 时按 AS-EXCEPT-PTR 完成，两者都不行时编译失败。草案里错误作为异常在 `co_await` 处抛出，逃出协程体后按 `exception_ptr` 完成或 `terminate()`；默认的 `error_types` 下两者的完成相同。
+- `task` 的帧用 co2 的 `CO2_BEG_WITH_ALLOCATOR(task<T>, alloc, (params), ...)` 指定分配器，代替草案协程参数里的 `allocator_arg, alloc`；不指定时用 `std::allocator`，草案用 `allocator_type()`。关闭异常时 `error_types` 默认为空，草案是 `completion_signatures<set_error_t(exception_ptr)>`。`Environment::await_storage_size` 是 lexec 的扩展，指定帧内为 awaiter 留的字节数。
+- `task` 有 stdexec 的 `as_awaitable(p)` 和 `affine()` 成员（草案没有，对应 cplusplus/sender-receiver#407）：在 task 里等待 task 时以对称转移启动，`task<T&>` 给出引用。不在 `inline_scheduler` 上的 task 把 co2 awaitable 当作 `coro::as_sender` 得到的 sender、经 `affine` 等待，这要求开启异常；这样等待返回引用的 awaitable 时得到副本（#407 尚未解决）。
 - `parallel_scheduler` 的后端接口以 `lexec::span<std::byte>` 代替 `std::span<std::byte>`：后端是编译进运行时的虚函数，其签名不能随语言模式改变。`receiver_proxy::try_query` 只在接收者的 stop token 本身是 `inplace_stop_token` 时返回它，其余情况返回 `nullopt`（标准允许由实现决定）。关闭异常时，完成签名里没有 `exception_ptr`，后端若报告错误则调用 `std::terminate`。
 - 线程池上的 `bulk` 系列把前驱的值移动存入 op state，向下游发送的是这些衰变后的值（标准允许「值或其衰变副本」）；它的 `bulk_unchunked` 每次领取一批下标，仍逐个下标调用函数，但不保证每个下标各在一个执行代理上（标准对此只是推荐做法）。
 
 ## 协程桥
 
 `lexec/coro/co2.hpp` 把 lexec 与 [co2](https://github.com/lvyues1994/coro) 接起来，不在 `execution.hpp` 里。桥需要支持三种完成通道的 co2 头文件，且仍需开启异常；lexec 核心库不依赖 co2。命名空间是 `lexec::coro`。
+
+- **协程 task**：`lexec::task<T, Environment>`（`[exec.task]`）在 `lexec/coro/task.hpp` 里，需要 co2，不需要异常。协程写成 `auto f(int x) CO2_BEG(lexec::task<int>, (x), locals...) { ... CO2_RETURN(v); } CO2_END`。
+  - 惰性：`connect` 得到的操作在 `start` 时才恢复协程。task 的调度器 `start_scheduler_type` 默认是 `task_scheduler`，由连接处环境的启动调度器做成；不是由它做成的调度器（类型不同，或由分配器、默认构造做成）先调度过去再运行协程体（cplusplus/sender-receiver#386）。
+  - 每次 `co_await` 都经过 `affine`，之后协程体回到 task 的调度器；`start_scheduler_type` 为 `inline_scheduler` 时不经过。promise 的环境给出调度器、`allocator_type` 的分配器、task 的 stop token，以及 `Environment` 的可转发查询。
+  - stop token 与接收者的类型相同时直接共用；接收者不能停止、task 的 token 是 `inplace_stop_token` 时给一个不能停止的 token（LWG 4663）；否则建 `stop_source_type`，在 `start` 时注册转发回调，完成前注销（#376）。
+  - 错误与停止：被等待的操作出错或停止时 task 随之结束，规则见「与标准的已知差异」。`CO2_YIELD(lexec::with_error{e})` 以 `e` 完成。协程体抛出的异常按草案处理。完成前先销毁协程帧，再通知接收者，帧只销毁一次（#375）；`error_types` 没有 `exception_ptr` 时不提及 `set_error(exception_ptr)`（#404）。
+  - 等待 task：`as_awaitable(p)` 以对称转移启动子 task，子 task 的调度器由父 task 的启动调度器做成，完成后直接恢复父 task；`affine()` 只在子 task 不在父 task 的调度器上完成时才调度回去。同步完成的长链不会加深栈。
+  - 等待 co2 awaitable：不在 `inline_scheduler` 上时经 `affine(coro::as_sender(awaitable))` 等待；在 `inline_scheduler` 上时直接按 co2 协议等待，promise 的 `get_stop_token()` 第一次被询问时才建一个 `co2::stop_source`，转发 task 的停止请求。
+  - awaiter 放在帧内的槽里：promise 以 `await_storage_size`（默认 384 字节，`Environment::await_storage_size` 可改）告诉 co2 槽的大小。等待 `schedule`、`then`、`let_value` 和 task 都放得下，`when_all` 两个子 sender 时约 416 字节，需要更大的槽。
 
 - **在 promise 的环境中等待 sender**：`lexec::as_awaitable(expr, p)`（`[exec.as.awaitable]`）和 `lexec::with_awaitable_senders<P>`（`[exec.with.awaitable.senders]`），在 `lexec/coro/as_awaitable.hpp` 和 `with_awaitable_senders.hpp` 里，需要 co2，不需要异常。
   - `as_awaitable` 按草案的顺序选择：`expr.as_awaitable(p)`；经 `transform_sender` 和 `get_await_completion_adaptor` 准备好的 sender 的 `as_awaitable(p)`；本身就是 awaiter 的 `expr`；该 sender 的 awaiter；否则 `expr` 本身。桥为 lexec sender 提供的 ADL awaiter 不算作现成的 awaiter，这类 sender 照样在 promise 的环境中等待。
@@ -275,7 +287,7 @@ struct then_op {
 - **co2 的 `Scheduler` 当作 lexec 调度器**：`coro::scheduler{pool}`，排队的是嵌在操作里的帧，不分配。与 `run_loop` 一样，只有可能请求停止时才报告 `set_stopped`，所以可以放进 `task_scheduler`，作为 task 的启动调度器。
 - **停止与迁移**：等待到 `set_stopped` 时，Task 通过 `return_stopped()` 停止，不再抛 `coro::stopped_error`。反向适配时，只有原生停止和 Task 已持有的旧式 `coro::stopped_error` 异常才映射成 `set_stopped`。`co2::scheduleOn` 在目标线程恢复时也是取消点。自定义 promise 要能接收 `return_stopped()`，手写包装 awaiter 应转发 `await_completion()`。
   - `co2::syncWait(task)` 现在返回 `co2::optional<T>`（`void` 对应 `co2::optional<co2::Unit>`），空表示停止。对 `Task<bool>`，先检查 `result.has_value()`，再读 `*result`；直接判断 `result` 测的是有没有值。要在协程里区分三种结果，可用 `co2::asResult`。
-- **与 co2 的耦合**：手写帧依赖 `co2::detail::FrameHeader` 的布局和 `FrameState::suspended`。开发构建在 [tests/CMakeLists.txt](../tests/CMakeLists.txt) 中固定 [co2 `d83555c`](https://github.com/lvyues1994/coro/commit/d83555cca7adf3455ad82edcb01eb5e0a9f8dddc)。自行提供头文件或设置 `FETCHCONTENT_SOURCE_DIR_CO2` 时，也要使用包含[停止回调登记修复](https://github.com/lvyues1994/coro/pull/2)的兼容版本；Clang 12 还需要[挂起点兼容修复](https://github.com/lvyues1994/coro/pull/3)。更新后请重新编译使用桥的代码。
+- **与 co2 的耦合**：手写帧依赖 `co2::detail::FrameHeader` 的布局和 `FrameState::suspended`。开发构建在 [tests/CMakeLists.txt](../tests/CMakeLists.txt) 中固定 [co2 `03b713d`](https://github.com/lvyues1994/coro/commit/03b713db34d22c1d38e20530e933c400cfc2efbc)。自行提供头文件或设置 `FETCHCONTENT_SOURCE_DIR_CO2` 时，也要使用包含[停止回调登记修复](https://github.com/lvyues1994/coro/pull/2)的兼容版本；Clang 12 还需要[挂起点兼容修复](https://github.com/lvyues1994/coro/pull/3)；`task` 还需要 promise 指定 awaiter 槽容量的 [`await_storage_size`](https://github.com/lvyues1994/coro/pull/4)，旧版本会忽略它。更新后请重新编译使用桥的代码。
   - **跨线程停止**：旧版 `fe59e19` 在登记回调解锁后才写入 `registered`，可能与另一线程在回调中同步完成并销毁操作时的读取竞争。修复后，`stop_callback` 先置位再登记，登记成功后不再访问该节点。
 - **与 C++26 的差异**：co2 用 `await_completion()` 和 `return_stopped()`，不是 `unhandled_stopped()`；awaiter 超出 co2 的内联槽（例如 MSVC 上 `exception_ptr` 为两个指针宽）时，co2 会为它分配一次。
 
@@ -401,8 +413,8 @@ lexec/
 - 内容：
   - C0（核心库，不依赖 co2）：`affine` 与 `task_scheduler`；`run_loop`（LWG4476）和 `static_thread_pool` 的调度改为不会失败，可以作为它们的启动调度器。已完成。
   - C1（`lexec/coro/`，需要 co2）：`as_awaitable(sndr, promise)`、`with_awaitable_senders<P>` 和 `as_sender(awaitable)`；协程桥等待 sender 时改用与它相同的 awaiter。已完成；`coro::scheduler` 也改为不会失败的调度，`coro::as_sender` 扩展到任意 co2 awaitable。
-  - C2（`lexec/coro/`）：`task<T, Environment>`。默认在 `task_scheduler` 上启动，每次等待都经过 `affine`，`start_scheduler_type` 为 `inline_scheduler` 时不经过；promise 同时提供 co2 的 `get_stop_token()`，第一次询问时才建 `co2::stop_source` 并转发 lexec 的停止请求。
-- 已知约束：co2 的挂起点不能在 `try` 里，所以协程体内捕获不到被等待 sender 的错误，`set_error` 直接结束 task；co2 的错误通道固定为 `co2::Error`，带类型的 `error_types` 要从 awaiter 旁路传给 promise；task 的 promise 需要更大的 awaiter 槽（co2 的 `detail::AwaitStorageSize`），才能把 `affine` 之后的 op state 放在帧里。
+  - C2（`lexec/coro/`）：`task<T, Environment>`。默认在 `task_scheduler` 上启动，每次等待都经过 `affine`，`start_scheduler_type` 为 `inline_scheduler` 时不经过；在 `inline_scheduler` 上直接等待 co2 awaitable 时，promise 提供 co2 的 `get_stop_token()`，第一次询问时才建 `co2::stop_source` 并转发 task 的停止请求。已完成。
+- 已知约束：co2 的挂起点不能在 `try` 里，所以协程体内捕获不到被等待 sender 的错误，`set_error` 直接结束 task；co2 的错误通道固定为 `co2::Error`，带类型的错误由 awaiter 交给 promise 的 `take_awaited_error`，再经错误通道结束协程；awaiter 槽的大小由 promise 的 `await_storage_size` 告诉 co2。
 - 验收：C0 的调度与 bulk 测试、`task_scheduler` 对 lexec 调度器不分配的测试；C1、C2 各自的值、错误、停止通道测试，以及在 `run_loop`、线程池之间往返后回到启动调度器的测试。
 
 ## 风险

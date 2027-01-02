@@ -3,6 +3,7 @@
 #include <doctest/doctest.h>
 
 #include <exception>
+#include <memory>
 #include <type_traits>
 
 namespace env_test {
@@ -249,6 +250,26 @@ TEST_CASE("get_stop_token reads the environment's token") {
     CHECK(lexec::get_stop_token(e) == source.get_token());
     source.request_stop();
     CHECK(lexec::get_stop_token(e).stop_requested());
+}
+
+template <int Tag>
+struct tagged_allocator : std::allocator<int> {
+    using std::allocator<int>::allocator;
+};
+
+static_assert(lexec::is_forwarding_query_v<lexec::get_scheduler_allocator_t>);
+static_assert(not std::is_invocable_v<lexec::get_scheduler_allocator_t, lexec::env<>>);
+
+TEST_CASE("get_scheduler_allocator prefers the environment's answer to its allocator") {
+    using lexec::detail::remove_cvref_t;
+    auto const allocator_only = lexec::prop{lexec::get_allocator, tagged_allocator<1>{}};
+    static_assert(
+        std::is_same_v<remove_cvref_t<decltype(lexec::get_scheduler_allocator(allocator_only))>, tagged_allocator<1>>);
+
+    auto const both = lexec::env{lexec::prop{lexec::get_scheduler_allocator, tagged_allocator<2>{}},
+                                 lexec::prop{lexec::get_allocator, tagged_allocator<1>{}}};
+    static_assert(std::is_same_v<remove_cvref_t<decltype(lexec::get_scheduler_allocator(both))>, tagged_allocator<2>>);
+    static_assert(std::is_same_v<remove_cvref_t<decltype(lexec::get_allocator(both))>, tagged_allocator<1>>);
 }
 
 } // namespace env_test

@@ -81,6 +81,26 @@ struct get_stop_token_t {
 };
 
 struct get_allocator_t : detail::required_query<get_allocator_t> {};
+
+// The allocator a scheduler made from an environment allocates with: the environment's own
+// answer, or else its allocator ([exec.get.scheduler.allocator]).
+struct get_scheduler_allocator_t {
+    template <class Env, std::enable_if_t<detail::has_query_v<Env const &, get_scheduler_allocator_t> or
+                                              detail::has_query_v<Env const &, get_allocator_t>,
+                                          int> = 0>
+    constexpr decltype(auto) operator()(Env const &env) const noexcept {
+        if constexpr (detail::has_query_v<Env const &, get_scheduler_allocator_t>) {
+            static_assert(noexcept(env.query(get_scheduler_allocator_t{})), "environment queries must be noexcept");
+            return env.query(get_scheduler_allocator_t{});
+        } else {
+            static_assert(noexcept(env.query(get_allocator_t{})), "environment queries must be noexcept");
+            return env.query(get_allocator_t{});
+        }
+    }
+
+    static constexpr bool query(forwarding_query_t) noexcept { return true; }
+};
+
 struct get_delegation_scheduler_t : detail::required_query<get_delegation_scheduler_t> {};
 // The scheduler an operation started with this environment is, or was, started on.
 struct get_start_scheduler_t : detail::required_query<get_start_scheduler_t> {};
@@ -218,6 +238,7 @@ struct get_forward_progress_guarantee_t {
 
 inline constexpr get_stop_token_t get_stop_token{};
 inline constexpr get_allocator_t get_allocator{};
+inline constexpr get_scheduler_allocator_t get_scheduler_allocator{};
 inline constexpr get_scheduler_t get_scheduler{};
 inline constexpr get_delegation_scheduler_t get_delegation_scheduler{};
 inline constexpr get_start_scheduler_t get_start_scheduler{};
