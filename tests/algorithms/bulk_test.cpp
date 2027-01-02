@@ -126,7 +126,9 @@ struct halving_domain {
     }
 };
 
-auto const halving = lexec::prop{lexec::get_domain, halving_domain{}};
+// A domain is stated by the scheduler things start on, whose domain it must be
+// (cplusplus/sender-receiver#387).
+auto const halving = lexec::prop{lexec::get_start_scheduler, lexec_test::scheduler_in<halving_domain>{}};
 
 } // namespace
 

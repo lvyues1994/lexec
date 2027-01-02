@@ -453,8 +453,8 @@ TEST_CASE("an unrelated erasure candidate does not prevent selecting the origina
 TEST_CASE("an erased value query can return a small scheduler by value") {
     using scheduler = lexec::any_scheduler<void_sender>;
     using receiver = lexec::any_receiver<completion_signatures<set_value_t(scheduler)>,
-                                         lexec::queries<scheduler(lexec::get_scheduler_t) noexcept>>;
-    lexec::any_sender<receiver> reader = lexec::read_env(lexec::get_scheduler);
+                                         lexec::queries<scheduler(lexec::get_start_scheduler_t) noexcept>>;
+    lexec::any_sender<receiver> reader = lexec::read_env(lexec::get_start_scheduler);
     auto pool = lexec::static_thread_pool{1};
     auto const result = lexec::sync_wait(lexec::starts_on(pool.get_scheduler(), std::move(reader)));
     REQUIRE(result.has_value());

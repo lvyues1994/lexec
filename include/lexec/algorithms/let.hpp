@@ -27,22 +27,19 @@ struct let_stopped_t;
 
 namespace detail {
 
-// SCHED-ENV: an environment whose current and start scheduler is Sch. Its domain is the
-// one Sch names, or else Sch's value completion domain in the receiver's forwarded
-// environment Env without its schedulers and domain (cplusplus/sender-receiver#379),
-// default_domain when Sch names none, so that a domain named further out never shows
-// through next to Sch.
+// SCHED-ENV: an environment whose start scheduler is Sch. Its domain is Sch's value
+// completion domain in the receiver's forwarded environment Env without its schedulers
+// and domain (cplusplus/sender-receiver#379), default_domain when Sch names none, so that
+// a domain named further out never shows through next to Sch. A domain Sch answers
+// get_domain with, which the draft used before, is not: it need not be where Sch
+// completes (cplusplus/sender-receiver#387). As in the draft, it does not name a current
+// scheduler: the receiver's still is.
 template <class Sch, class Env = env<>>
 struct sched_env {
-    constexpr Sch query(get_scheduler_t) const noexcept { return sch; }
     constexpr Sch query(get_start_scheduler_t) const noexcept { return sch; }
 
     constexpr auto query(get_domain_t) const noexcept {
-        if constexpr (has_query_v<Sch const &, get_domain_t>) {
-            return sch.query(get_domain_t{});
-        } else {
-            return completion_domain_type_t<set_value_t, Sch, hide_sched_env<Env>>{};
-        }
+        return completion_domain_type_t<set_value_t, Sch, hide_sched_env<Env>>{};
     }
 
     Sch sch;
@@ -66,9 +63,38 @@ constexpr auto make_let_env([[maybe_unused]] Attrs const &attrs, [[maybe_unused]
 template <class SetTag, class Attrs, class... Env>
 using let_env_t = decltype(make_let_env<SetTag>(std::declval<Attrs const &>(), std::declval<fwd_env_t<Env> const &>()...));
 
-// The second sender's environment: let-env, then the receiver's forwarding queries.
+// The second sender's environment: let-env, then the receiver's forwarding queries. Unless
+// let-env names the scheduler the second sender starts on, the receiver's start scheduler
+// and domain do not show through: the second sender is started where the predecessor
+// completed, not where the let operation was (cplusplus/sender-receiver#378).
+template <class LetEnv, class Env>
+using let_forwarded_env_t =
+    std::conditional_t<has_query_v<LetEnv const &, get_start_scheduler_t>, fwd_env_t<Env>, fwd_env_elsewhere<Env>>;
+
 template <class LetEnv, class... Env>
-using let_second_env_t = env<env_ref<LetEnv>, fwd_env_t<Env>...>;
+using let_second_env_t = env<env_ref<LetEnv>, let_forwarded_env_t<LetEnv, Env>...>;
+
+template <class LetEnv, class T>
+constexpr let_forwarded_env_t<LetEnv, env_of_t<T>> get_let_forwarded_env(T const &rcvr) noexcept {
+    if constexpr (has_query_v<LetEnv const &, get_start_scheduler_t>) {
+        return detail::get_fwd_env(rcvr);
+    } else {
+        return detail::get_fwd_env_elsewhere(rcvr);
+    }
+}
+
+// The same for an environment a query is asked with, which is borrowed unless Cat, the
+// category to build it in, is Env itself: an owned copy, as when the receiver's
+// environment is returned by value.
+template <class LetEnv, class Env, class Cat = Env const &>
+constexpr let_forwarded_env_t<LetEnv, Cat> make_let_forwarded_env(Env const &rcvr_env) noexcept(
+    noexcept(fwd_env_t<Cat>{std::declval<Env const &>()})) {
+    if constexpr (has_query_v<LetEnv const &, get_start_scheduler_t>) {
+        return fwd_env_t<Cat>{rcvr_env};
+    } else {
+        return {fwd_env_t<Cat>{rcvr_env}};
+    }
+}
 
 template <class Fn, class Env2, class... Vs>
 struct let_bind_traits {
@@ -187,12 +213,21 @@ struct let_completion_domain<SetTag, Tag, Fn, Child, Env, std::void_t<completion
 };
 
 // let completes where the second sender for its channel does, and, for the channels it
-// passes through, where its predecessor does.
+// passes through, where its predecessor does. It calls its function where the
+// predecessor completes with SetTag, so it is customized there, if the predecessor names
+// it (cplusplus/sender-receiver#380).
 template <class SetTag, class Fn, class Child>
 struct let_attrs {
     template <class Tag, class Env, std::enable_if_t<is_completion_tag_v<Tag>, int> = 0>
     constexpr auto query(get_completion_domain_t<Tag>, Env &&) const noexcept ->
         typename let_completion_domain<SetTag, Tag, Fn, Child, Env>::type {
+        return {};
+    }
+
+    template <class Tag, class... Env, std::enable_if_t<std::is_void_v<Tag>, int> = 0,
+              class Domain = remove_cvref_t<decltype(get_completion_domain<SetTag>(
+                  std::declval<env_of_t<Child>>(), std::declval<fwd_env_t<Env>>()...))>>
+    constexpr Domain query(get_completion_domain_t<Tag>, Env &&...) const noexcept {
         return {};
     }
 };
@@ -216,7 +251,8 @@ struct let_receiver {
     void set_stopped() && noexcept { lexec::set_stopped(static_cast<Rcvr &&>(*rcvr)); }
 
     env_type get_env() const noexcept {
-        return detail::join_fwd_env([this] { return env_ref<LetEnv>{let_env}; }, *rcvr);
+        return detail::join_env_with([this] { return env_ref<LetEnv>{let_env}; },
+                                     [this] { return detail::get_let_forwarded_env<LetEnv>(*rcvr); });
     }
 
     Rcvr *rcvr;

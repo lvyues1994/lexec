@@ -179,7 +179,7 @@ TEST_CASE("then borrows its env") {
 TEST_CASE("let keeps the env category") {
     auto const check = [](auto source) {
         auto const sndr = scheduled_just<decltype(source())>{} | lexec::let_value([]() noexcept {
-            return lexec::when_all(lexec::read_env(lexec::get_scheduler), lexec::read_env(forwarded_query_t{})) |
+            return lexec::when_all(lexec::read_env(lexec::get_start_scheduler), lexec::read_env(forwarded_query_t{})) |
                    lexec::then([](lexec::inline_scheduler, int const v) noexcept { return v; });
         });
         CHECK(run(sndr, source) == 42);
@@ -196,8 +196,9 @@ struct then_domain {
     }
 };
 
+// A scheduler names its domain as the one its work completes in (cplusplus/sender-receiver#379).
 struct then_scheduler : lexec::inline_scheduler {
-    then_domain query(lexec::get_domain_t) const noexcept { return {}; }
+    then_domain query(lexec::get_completion_domain_t<lexec::set_value_t>) const noexcept { return {}; }
 };
 
 TEST_CASE("let uses the connected environment category to select the completion domain") {

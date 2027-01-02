@@ -147,12 +147,42 @@ constexpr auto find_scheduler_domain() noexcept {
     }
 }
 
+// The domain of the scheduler a sender completes on with Tag, as get_completion_domain
+// gives it for that scheduler, default_domain included, which is what a completion
+// domain must agree with (cplusplus/sender-receiver#387). A scheduler that answers for
+// itself is not checked against itself.
+template <class Tag, class Attrs, class... Envs>
+constexpr auto find_completion_scheduler_domain() noexcept {
+    if constexpr (is_detected_v<completion_scheduler_result_t, Tag, Attrs, Envs...>) {
+        using scheduler = completion_scheduler_result_t<Tag, Attrs, Envs...>;
+        // Not even named for a scheduler asked about itself: its domain is being found.
+        if constexpr (std::is_same_v<scheduler, remove_cvref_t<Attrs>>) {
+            return domain_not_found<Tag>{};
+        } else if constexpr (is_detected_v<completion_domain_type_t, set_value_t, scheduler, Envs...>) {
+            return type_identity<completion_domain_type_t<set_value_t, scheduler, Envs...>>{};
+        } else {
+            return domain_not_found<Tag>{};
+        }
+    } else {
+        return domain_not_found<Tag>{};
+    }
+}
+
 template <class Tag, class Attrs, class... Envs>
 constexpr auto find_completion_domain() noexcept {
     // Preserve borrowed vs. owned when an adaptor computes its children's
     // environments. This is type-only; the query never consumes an environment.
     if constexpr (has_try_query_v<Attrs, get_completion_domain_t<Tag>, stored_env_t<Envs> const &&...>) {
-        return type_identity<try_query_result_t<get_completion_domain_t<Tag>, Attrs, stored_env_t<Envs> const &&...>>{};
+        using domain = try_query_result_t<get_completion_domain_t<Tag>, Attrs, stored_env_t<Envs> const &&...>;
+        if constexpr (not std::is_void_v<Tag>) {
+            using scheduler_domain = decltype(find_completion_scheduler_domain<Tag, Attrs, Envs...>());
+            if constexpr (not std::is_same_v<scheduler_domain, domain_not_found<Tag>>) {
+                static_assert(std::is_same_v<domain, typename scheduler_domain::type>,
+                              "lexec::get_completion_domain: a completion domain must be the domain of the completion "
+                              "scheduler (cplusplus/sender-receiver#387)");
+            }
+        }
+        return type_identity<domain>{};
     } else if constexpr (std::is_void_v<Tag>) {
         return find_completion_domain<set_value_t, Attrs, Envs...>();
     } else if constexpr (not std::is_same_v<decltype(find_scheduler_domain<Tag, Attrs, Envs...>()), domain_not_found<Tag>>) {
@@ -176,6 +206,11 @@ using start_scheduler_domain_t = completion_domain_type_t<set_value_t, env_start
 template <class Env>
 constexpr auto find_env_domain() noexcept {
     if constexpr (is_detected_v<env_domain_query_t, Env>) {
+        if constexpr (is_detected_v<start_scheduler_domain_t, Env>) {
+            static_assert(std::is_same_v<env_domain_query_t<Env>, start_scheduler_domain_t<Env>>,
+                          "lexec::get_domain: an environment's domain must be the domain of its start scheduler "
+                          "(cplusplus/sender-receiver#387)");
+        }
         return type_identity<env_domain_query_t<Env>>{};
     } else if constexpr (is_detected_v<start_scheduler_domain_t, Env>) {
         return type_identity<start_scheduler_domain_t<Env>>{};
@@ -198,7 +233,10 @@ struct get_domain_t {
 };
 
 // The domain where a sender completes with Tag; get_completion_domain<> asks for the
-// domain used to dispatch algorithm customizations.
+// domain used to dispatch algorithm customizations. That domain is where an algorithm
+// does its work, so it is not forwarded: the draft makes the query a forwarding one only
+// for a completion tag, and an adaptor that forwarded its child's would be customized
+// where its child's work is done (cplusplus/sender-receiver#380).
 template <class Tag>
 struct get_completion_domain_t {
     static_assert(std::is_void_v<Tag> or detail::is_completion_tag_v<Tag>,
@@ -210,7 +248,7 @@ struct get_completion_domain_t {
         return Domain{};
     }
 
-    static constexpr bool query(forwarding_query_t) noexcept { return true; }
+    static constexpr bool query(forwarding_query_t) noexcept { return not std::is_void_v<Tag>; }
 };
 
 inline constexpr get_domain_t get_domain{};
@@ -266,6 +304,28 @@ struct inline_attrs {
     template <class Tag, class Env, std::enable_if_t<is_one_of_v<Tag, Tags...>, int> = 0>
     constexpr auto query(get_completion_domain_t<Tag>, Env const &env) const noexcept {
         return get_domain(env);
+    }
+};
+
+// Attributes of an algorithm whose work is done where its child completes with SetTag:
+// it is customized in the domain the child names for that (cplusplus/sender-receiver#380).
+// Every other query is the child's.
+template <class SetTag, class Attrs>
+struct work_domain_attrs {
+    Attrs attrs;
+
+    template <class Tag, class... Env, std::enable_if_t<std::is_void_v<Tag>, int> = 0>
+    constexpr auto query(get_completion_domain_t<Tag>, Env &&...env) const noexcept
+        -> decltype(get_completion_domain<SetTag>(attrs, static_cast<Env &&>(env)...)) {
+        return {};
+    }
+
+    template <class Query, class... Args,
+              std::enable_if_t<not std::is_same_v<Query, get_completion_domain_t<void>>, int> = 0,
+              std::enable_if_t<can_relay_query_v<Attrs, Query, Args...>, int> = 0>
+    constexpr decltype(auto) query(Query query_tag, Args &&...args) const
+        noexcept(noexcept(attrs.query(query_tag, static_cast<Args &&>(args)...))) {
+        return attrs.query(query_tag, static_cast<Args &&>(args)...);
     }
 };
 

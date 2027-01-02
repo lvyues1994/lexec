@@ -59,6 +59,14 @@ struct from_starts_on_schedule {};
 template <class From, class Tag>
 struct starts_on_source {};
 
+// let and write_env join an environment in front of their receiver's and return the
+// result by value, so a starts_on connected with either connects its child with a copy.
+template <class Env>
+inline constexpr bool is_joined_by_value_v = false;
+
+template <class Target, class... Envs>
+inline constexpr bool is_joined_by_value_v<env<env_ref<Target>, Envs...>> = true;
+
 // let_value itself completes with an error where the schedule completed with a value
 // when moving or connecting the child can throw.
 template <class Tag, class Sch, class Child, class Env>
@@ -93,6 +101,24 @@ struct starts_on_attrs {
 
     template <class Env>
     using child_env = starts_on_child_env_t<Sch, Env>;
+
+    // A query's environment is borrowed, and so is the child's environment built from it,
+    // while the child is connected with an owned copy when the receiver's environment is
+    // returned by value. A child that says where it completes only in that one is asked in
+    // a copy, when copying cannot throw. Either says where the same child completes. An
+    // environment let or write_env joined is asked in a copy directly: a nested starts_on
+    // is asked in one, and trying both at every level would double the work at each.
+    template <class Tag, class Cat>
+    struct child_answers_in : std::bool_constant<std::is_invocable_v<get_completion_scheduler_t<Tag>, child_attrs const &,
+                                                                     child_env<Cat> const &>> {};
+
+    template <class Tag, class Env>
+    using child_query_env_t =
+        std::conditional_t<std::conjunction_v<std::is_nothrow_copy_constructible<Env>,
+                                              std::is_nothrow_move_constructible<Env>,
+                                              std::disjunction<std::bool_constant<is_joined_by_value_v<Env>>,
+                                                               std::negation<child_answers_in<Tag, Env const &>>>>,
+                           Env, Env const &>;
 
     template <class Source, class Env>
     struct source_of;
@@ -138,11 +164,27 @@ struct starts_on_attrs {
     template <class Tag, class Env>
     using single_source_t = typename single_source<starts_on_sources_t<Tag, Sch, Child, Env const &>>::type;
 
+    // The category a source is asked in: see child_query_env_t.
+    template <class Source, class Env>
+    struct source_category {
+        using type = Env const &;
+    };
+
+    template <class Tag, class Env>
+    struct source_category<starts_on_source<from_starts_on_child, Tag>, Env> {
+        using type = child_query_env_t<Tag, Env>;
+    };
+
+    template <class Tag, class Env>
+    using single_source_category_t = typename source_category<single_source_t<Tag, Env>, Env>::type;
+
+    template <class Tag, class Env>
+    using single_source_of = source_of<single_source_t<Tag, Env>, single_source_category_t<Tag, Env>>;
+
     template <class Tag, class Env>
     using source_scheduler_t =
-        completion_scheduler_result_t<typename source_of<single_source_t<Tag, Env>, Env const &>::tag,
-                                      typename source_of<single_source_t<Tag, Env>, Env const &>::attrs,
-                                      typename source_of<single_source_t<Tag, Env>, Env const &>::env>;
+        completion_scheduler_result_t<typename single_source_of<Tag, Env>::tag, typename single_source_of<Tag, Env>::attrs,
+                                      typename single_source_of<Tag, Env>::env>;
 
     template <class Tag, class Env>
     using channel_domain_t = typename sources_domain<starts_on_sources_t<Tag, Sch, Child, Env>, Env>::type;
@@ -152,9 +194,7 @@ struct starts_on_attrs {
 
     // Class templates, so that std::conjunction instantiates them only when needed.
     template <class Env>
-    struct child_has_value_scheduler
-        : std::bool_constant<std::is_invocable_v<get_completion_scheduler_t<set_value_t>, child_attrs const &,
-                                                 child_env<Env const &> const &>> {};
+    struct child_has_value_scheduler : child_answers_in<set_value_t, child_query_env_t<set_value_t, Env>> {};
 
     template <class Env>
     struct child_has_value_domain
@@ -167,17 +207,18 @@ struct starts_on_attrs {
     template <class Tag, class Env>
     struct channel_has_domain : std::bool_constant<is_detected_v<channel_domain_t, Tag, Env>> {};
 
-    // Calls fn with the attributes and the environment of the source.
-    template <class Tag, class Env, class Fn>
+    // Calls fn with the attributes and the environment of the source, asked in category Cat.
+    template <class Cat, class Tag, class Env, class Fn>
     constexpr auto with_source(starts_on_source<from_starts_on_child, Tag>, Env const &env, Fn fn) const noexcept {
         auto const schedule_sndr = continues_on(just(), sch);
-        auto const forwarded = detail::make_fwd_env(env);
-        using let_env = let_env_t<set_value_t, schedule_attrs, Env const &>;
+        auto const forwarded = fwd_env_t<Cat>{env};
+        using let_env = let_env_t<set_value_t, schedule_attrs, Cat>;
         let_env const local = detail::make_let_env<set_value_t>(lexec::get_env(schedule_sndr), forwarded);
-        return fn(attrs, child_env<Env const &>{env_ref<let_env>{std::addressof(local)}, forwarded});
+        return fn(attrs, child_env<Cat>{env_ref<let_env>{std::addressof(local)},
+                                        detail::make_let_forwarded_env<let_env, Env, Cat>(env)});
     }
 
-    template <class Tag, class Env, class Fn>
+    template <class Cat, class Tag, class Env, class Fn>
     constexpr auto with_source(starts_on_source<from_starts_on_schedule, Tag>, Env const &env, Fn fn) const noexcept {
         auto const schedule_sndr = continues_on(just(), sch);
         return fn(lexec::get_env(schedule_sndr), detail::make_fwd_env(env));
@@ -186,11 +227,10 @@ struct starts_on_attrs {
     template <class Tag, class Env,
               std::enable_if_t<std::conjunction_v<std::is_same<Tag, set_value_t>, child_has_value_scheduler<Env>>, int> = 0>
     constexpr auto query(get_completion_scheduler_t<Tag> q, Env const &env) const noexcept
-        -> completion_scheduler_result_t<set_value_t, child_attrs, child_env<Env const &>> {
-        return with_source(starts_on_source<from_starts_on_child, set_value_t>{}, env,
-                           [q](auto const &source_attrs, auto const &source_env) noexcept {
-                               return q(source_attrs, source_env);
-                           });
+        -> completion_scheduler_result_t<set_value_t, child_attrs, child_env<child_query_env_t<set_value_t, Env>>> {
+        return with_source<child_query_env_t<set_value_t, Env>>(
+            starts_on_source<from_starts_on_child, set_value_t>{}, env,
+            [q](auto const &source_attrs, auto const &source_env) noexcept { return q(source_attrs, source_env); });
     }
 
     template <class Tag, class Env,
@@ -204,10 +244,11 @@ struct starts_on_attrs {
               std::enable_if_t<std::conjunction_v<is_error_or_stopped<Tag>, channel_has_scheduler<Tag, Env>>, int> = 0>
     constexpr auto query(get_completion_scheduler_t<Tag>, Env const &env) const noexcept -> source_scheduler_t<Tag, Env> {
         using source = single_source_t<Tag, Env>;
-        using source_tag = typename source_of<source, Env const &>::tag;
-        return with_source(source{}, env, [](auto const &source_attrs, auto const &source_env) noexcept {
-            return get_completion_scheduler<source_tag>(source_attrs, source_env);
-        });
+        using source_tag = typename single_source_of<Tag, Env>::tag;
+        return with_source<single_source_category_t<Tag, Env>>(
+            source{}, env, [](auto const &source_attrs, auto const &source_env) noexcept {
+                return get_completion_scheduler<source_tag>(source_attrs, source_env);
+            });
     }
 
     template <class Tag, class Env,
@@ -224,17 +265,20 @@ struct starts_on_attrs {
         return attrs.query(q);
     }
 
+    // starts_on's work is to start its child on sch, so it is customized in sch's domain
+    // (cplusplus/sender-receiver#380).
+    template <class Tag, class... Env, std::enable_if_t<std::is_void_v<Tag>, int> = 0>
+    constexpr auto query(get_completion_domain_t<Tag>, Env &&...env) const noexcept
+        -> decltype(get_completion_domain<set_value_t>(sch, static_cast<Env &&>(env)...)) {
+        return {};
+    }
+
     template <class Query, class... Args, std::enable_if_t<not is_completion_query_v<Query>, int> = 0>
     constexpr auto query(Query q, Args &&...args) const noexcept(noexcept(attrs.query(q, static_cast<Args &&>(args)...)))
         -> decltype(attrs.query(q, static_cast<Args &&>(args)...)) {
         return attrs.query(q, static_cast<Args &&>(args)...);
     }
 };
-
-// starts_on completes with a value only from its child.
-template <class Sch, class Child>
-inline constexpr bool may_complete_with_v<set_value_t, starts_on_attrs<Sch, Child>> =
-    may_complete_with_v<set_value_t, typename starts_on_attrs<Sch, Child>::child_attrs>;
 
 // Completions do not depend on the environment the lowering happens in.
 struct starts_on_impls : default_impls {
@@ -304,23 +348,47 @@ constexpr auto lower_on(Data &&data, Child &&child, Env const &env) noexcept(
     return continues_on(static_cast<Data &&>(data).closure(continues_on(static_cast<Child &&>(child), data.sch)), orig);
 }
 
-// Stands in for on's child when on is lowered to answer a query about its completions:
-// it has the child's completions, attributes and exception specifications, without a
-// copy of the child. It is never connected.
+// Copies and moves as Child does, as far as whether it can be copied and whether copying
+// or moving can throw.
+template <class Child, bool = std::is_copy_constructible_v<Child>>
+struct copies_like {
+    copies_like() = default;
+    constexpr copies_like(copies_like const &) noexcept(std::is_nothrow_copy_constructible_v<Child>) {}
+    constexpr copies_like(copies_like &&) noexcept(std::is_nothrow_move_constructible_v<Child>) {}
+    copies_like &operator=(copies_like const &) = delete;
+    copies_like &operator=(copies_like &&) = delete;
+};
+
 template <class Child>
-struct on_child_proxy {
+struct copies_like<Child, false> {
+    copies_like() = default;
+    copies_like(copies_like const &) = delete;
+    constexpr copies_like(copies_like &&) noexcept(std::is_nothrow_move_constructible_v<Child>) {}
+    copies_like &operator=(copies_like const &) = delete;
+    copies_like &operator=(copies_like &&) = delete;
+};
+
+// Stands in for on's child when on is lowered to answer a query about its completions:
+// it has the child's completions, attributes and exception specifications, and copies
+// as the child does, without a copy of the child. It is never connected.
+template <class Child>
+struct on_child_proxy : copies_like<Child> {
     using sender_concept = sender_t;
 
     constexpr explicit on_child_proxy(Child const &child_) noexcept : child(std::addressof(child_)) {}
-    constexpr on_child_proxy(on_child_proxy &&other) noexcept(std::is_nothrow_move_constructible_v<Child>)
-        : child(other.child) {}
 
     template <class Self, class... Env>
-    static auto get_completion_signatures() -> completion_signatures_of_t<Child, Env...>;
+    static auto get_completion_signatures()
+        -> completion_signatures_of_t<std::conditional_t<std::is_lvalue_reference_v<Self>, Child const &, Child>, Env...>;
 
     template <class Rcvr>
     auto connect(Rcvr rcvr) && noexcept(noexcept(lexec::connect(std::declval<Child>(), std::declval<Rcvr>())))
         -> connect_result_t<Child, Rcvr>;
+
+    // A loop closure connects its child again as an lvalue for each iteration.
+    template <class Rcvr>
+    auto connect(Rcvr rcvr) const & noexcept(noexcept(lexec::connect(std::declval<Child const &>(), std::declval<Rcvr>())))
+        -> connect_result_t<Child const &, Rcvr>;
 
     constexpr env_of_t<Child const &> get_env() const noexcept { return lexec::get_env(*child); }
 
@@ -386,8 +454,18 @@ struct on_attrs {
                                             lowers_nothrow<Env>>> {};
 
     template <class Query, class Env>
-    using answers = std::conjunction<std::bool_constant<is_completion_query_v<Query>>,
-                                     std::disjunction<answered_by_return<Query, Env>, answered_by_lowering<Query, Env>>>;
+    using answers =
+        std::conjunction<std::bool_constant<is_completion_query_v<Query> and
+                                            not(is_scheduler_v<Data> and std::is_same_v<Query, get_completion_domain_t<void>>)>,
+                         std::disjunction<answered_by_return<Query, Env>, answered_by_lowering<Query, Env>>>;
+
+    // on(sch, sndr) is customized where its work is done, on sch (cplusplus/sender-receiver#355).
+    template <class Tag, class... Env, bool Transfers = is_scheduler_v<Data>,
+              std::enable_if_t<std::is_void_v<Tag> and Transfers, int> = 0>
+    constexpr auto query(get_completion_domain_t<Tag>, Env &&...env) const noexcept
+        -> decltype(get_completion_domain<set_value_t>(*data, static_cast<Env &&>(env)...)) {
+        return {};
+    }
 
     // Domains are only computed, so nothing is lowered to answer for them.
     template <class Query, class Env, std::enable_if_t<answers<Query, Env>::value, int> = 0>
@@ -421,11 +499,6 @@ struct impls_for<on_t> : lowered_impls {
         return {std::addressof(data), std::addressof(child), detail::get_fwd_env(child)};
     }
 };
-
-// on(sch, sndr) completes with a value only from its child; the closure form, from its closure.
-template <class Data, class Child>
-inline constexpr bool may_complete_with_v<set_value_t, on_attrs<Data, Child>> =
-    not is_scheduler_v<Data> or may_complete_with_v<set_value_t, typename on_attrs<Data, Child>::child_attrs>;
 
 // Without a return scheduler the default transformation is unavailable.
 // The unlowered sender has no operation of its own.
