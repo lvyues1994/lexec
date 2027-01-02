@@ -51,11 +51,12 @@ list(FILTER lexec_bridge_headers INCLUDE REGEX "^lexec/coro/")
 lexec_add_header_check(lexec_header_check ${lexec_public_headers})
 target_link_libraries(lexec_header_check PRIVATE lexec::lexec lexec_dev)
 
-# The co2 bridge, whose tests fetch co2; the bridge needs exceptions, and co2's headers are
-# included as system headers so that lexec's warnings do not apply to them.
-if(LEXEC_WITH_CO2 AND NOT LEXEC_DISABLE_EXCEPTIONS)
+# lexec's coroutine support on co2, whose tests fetch co2; co2's headers are included as
+# system headers so that lexec's warnings do not apply to them. The bridge (co2.hpp) needs
+# exceptions; lexec::as_awaitable and with_awaitable_senders do not.
+if(LEXEC_WITH_CO2)
     if(CMAKE_VERSION VERSION_LESS 3.25)
-        message(WARNING "The co2 bridge's tests need CMake 3.25 or newer; skipping them")
+        message(WARNING "The co2 coroutine tests need CMake 3.25 or newer; skipping them")
     else()
         FetchContent_Declare(co2
             GIT_REPOSITORY https://github.com/lvyues1994/coro.git
@@ -64,13 +65,18 @@ if(LEXEC_WITH_CO2 AND NOT LEXEC_DISABLE_EXCEPTIONS)
         FetchContent_MakeAvailable(co2)
 
         file(GLOB lexec_coro_test_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/coro/*.cpp")
-        if(LEXEC_SANITIZERS)
+        if(LEXEC_DISABLE_EXCEPTIONS)
+            list(FILTER lexec_coro_test_sources EXCLUDE REGEX "/(co2_bridge|allocation)_test\\.cpp$")
+            list(FILTER lexec_bridge_headers EXCLUDE REGEX "^lexec/coro/co2\\.hpp$")
+        elseif(LEXEC_SANITIZERS)
             list(FILTER lexec_coro_test_sources EXCLUDE REGEX "/allocation_test\\.cpp$")
         else()
             list(APPEND lexec_coro_test_sources support/allocation_counter.cpp)
         endif()
         add_executable(lexec_coro_tests ${lexec_coro_test_sources} test_main.cpp)
         target_link_libraries(lexec_coro_tests PRIVATE lexec::lexec lexec::runtime lexec_dev co2::co2 doctest::doctest)
+        target_compile_definitions(lexec_coro_tests PRIVATE
+            $<$<BOOL:${LEXEC_DISABLE_EXCEPTIONS}>:DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS>)
         # co2 turns on MSVC's conforming preprocessor, under which older Windows SDK
         # headers warn (C5105). co2's ThreadPool parks workers with a fence-based protocol,
         # which GCC warns ThreadSanitizer cannot follow.
