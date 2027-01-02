@@ -41,8 +41,9 @@ static_assert(lexec_test::same_signature_set_v<
 template <class T>
 inline constexpr bool is_parallel_bulk_sender_v = false;
 template <bool Chunked, bool Parallel, class Child, class Shape, class Fn>
-inline constexpr bool is_parallel_bulk_sender_v<lexec::detail::parallel_bulk_sender<Chunked, Parallel, Child, Shape, Fn>> =
-    true;
+inline constexpr bool
+    is_parallel_bulk_sender_v<lexec::detail::backend_bulk_sender<lexec::parallel_scheduler, Chunked, Parallel, Child, Shape, Fn>> =
+        true;
 
 using parallel_schedule = decltype(lexec::schedule(std::declval<lexec::parallel_scheduler>()));
 template <class Sndr>

@@ -42,6 +42,10 @@ struct default_impls {
     // false; the framework then connects none of them.
     static constexpr bool connects_children = true;
 
+    // An algorithm whose senders complete where they are started, at least with some
+    // children, defines `template <class Sndr> static auto affine(Sndr &&sndr)` returning
+    // such a sender, which basic_sender's affine() member returns (see affine_t).
+
     template <class Data, class... Child>
     static constexpr auto get_attrs(Data const &, [[maybe_unused]] Child const &...child) noexcept {
         if constexpr (sizeof...(Child) == 1) {
@@ -69,6 +73,16 @@ struct default_impls {
     template <class Index, class State, class Rcvr, class Tag, class... Args>
     static constexpr void complete(Index, State &, Rcvr &rcvr, Tag, Args &&...args) noexcept {
         Tag{}(static_cast<Rcvr &&>(rcvr), static_cast<Args &&>(args)...);
+    }
+};
+
+// An algorithm whose senders complete, in every environment, on the execution agent that
+// starts them: affine returns them as they are.
+struct completes_where_started_impls : default_impls {
+    template <class Sndr, std::enable_if_t<std::is_constructible_v<remove_cvref_t<Sndr>, Sndr>, int> = 0>
+    static constexpr remove_cvref_t<Sndr> affine(Sndr &&sndr) noexcept(
+        std::is_nothrow_constructible_v<remove_cvref_t<Sndr>, Sndr>) {
+        return static_cast<Sndr &&>(sndr);
     }
 };
 
@@ -251,6 +265,20 @@ struct basic_sender {
         return children.apply([this, &fn](Child const &...child) -> decltype(auto) {
             return static_cast<Fn &&>(fn)(Tag{}, data, child...);
         });
+    }
+
+    // A sender that completes where it is started, as its algorithm's affine hook tells,
+    // is what affine lowers it to ([exec.affine]).
+    template <class Self = basic_sender>
+    constexpr auto affine() && noexcept(noexcept(impls_for<Tag>::affine(std::declval<Self>())))
+        -> decltype(impls_for<typename Self::tag_type>::affine(std::declval<Self>())) {
+        return impls_for<Tag>::affine(static_cast<basic_sender &&>(*this));
+    }
+
+    template <class Self = basic_sender>
+    constexpr auto affine() const & noexcept(noexcept(impls_for<Tag>::affine(std::declval<Self const &>())))
+        -> decltype(impls_for<typename Self::tag_type>::affine(std::declval<Self const &>())) {
+        return impls_for<Tag>::affine(*this);
     }
 
     LEXEC_NO_UNIQUE_ADDRESS Data data;

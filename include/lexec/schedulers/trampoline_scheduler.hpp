@@ -7,6 +7,7 @@
 #include <lexec/core/operation_state.hpp>
 #include <lexec/core/queries.hpp>
 #include <lexec/core/receiver.hpp>
+#include <lexec/core/scheduler.hpp>
 #include <lexec/core/sender.hpp>
 #include <lexec/detail/meta.hpp>
 #include <lexec/stop_token.hpp>
@@ -115,36 +116,18 @@ struct trampoline_operation : trampoline_task {
 
 private:
     static void run(trampoline_task *const task) noexcept {
-        auto &self = *static_cast<trampoline_operation *>(task);
-        if constexpr (not is_unstoppable_token_v<stop_token_of_t<env_of_t<Rcvr>>>) {
-            if (lexec::get_stop_token(lexec::get_env(self.rcvr)).stop_requested()) {
-                lexec::set_stopped(static_cast<Rcvr &&>(self.rcvr));
-                return;
-            }
-        }
-        lexec::set_value(static_cast<Rcvr &&>(self.rcvr));
+        detail::complete_schedule(static_cast<trampoline_operation *>(task)->rcvr);
     }
 
     Rcvr rcvr;
     trampoline_limits limits;
 };
 
-// Without an environment, whether the receiver can ask to stop is unknown, so the
-// sender is dependent.
-template <class EnvList>
-struct trampoline_completions {};
-
-template <class Env>
-struct trampoline_completions<type_list<Env>> {
-    using type = std::conditional_t<is_unstoppable_token_v<stop_token_of_t<Env>>, completion_signatures<set_value_t()>,
-                                    completion_signatures<set_value_t(), set_stopped_t()>>;
-};
-
 struct trampoline_sender {
     using sender_concept = sender_t;
 
     template <class Self, class... Env>
-    static auto get_completion_signatures() -> typename trampoline_completions<type_list<Env...>>::type;
+    static auto get_completion_signatures() -> infallible_schedule_completions_t<Env...>;
 
     template <class Rcvr>
     trampoline_operation<Rcvr> connect(Rcvr rcvr) const noexcept(std::is_nothrow_move_constructible_v<Rcvr>) {

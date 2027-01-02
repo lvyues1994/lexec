@@ -135,18 +135,16 @@ struct shared_int {
     }
 };
 
-// The results are decayed into the operation; the scheduler's own error and stopped
-// completions join them.
+// The results are decayed into the operation; the scheduler's own stopped completion joins
+// them where a stop can be requested. Until then they are unknown.
 using onto_run_loop = decltype(lexec::just() | lexec::then(shared_int{}) |
                                lexec::continues_on(std::declval<run_loop_scheduler>()));
-#if LEXEC_HAS_EXCEPTIONS
-static_assert(lexec_test::same_signature_set_v<
-              completion_signatures<set_value_t(int), set_stopped_t(), set_error_t(std::exception_ptr)>,
-              completion_signatures_of_t<onto_run_loop>>);
-#else
+using stoppable_env = lexec::prop<lexec::get_stop_token_t, lexec::inplace_stop_token>;
+static_assert(lexec::is_dependent_sender_v<onto_run_loop>);
 static_assert(lexec_test::same_signature_set_v<completion_signatures<set_value_t(int), set_stopped_t()>,
-                                               completion_signatures_of_t<onto_run_loop>>);
-#endif
+                                               completion_signatures_of_t<onto_run_loop, stoppable_env>>);
+static_assert(lexec_test::same_signature_set_v<completion_signatures<set_value_t(int)>,
+                                               completion_signatures_of_t<onto_run_loop, lexec::env<>>>);
 
 // continues_on dispatches algorithms to the scheduler's domain; the schedule_from it
 // wraps its predecessor in dispatches to the predecessor's.

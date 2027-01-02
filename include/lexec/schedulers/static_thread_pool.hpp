@@ -8,6 +8,7 @@
 #include <lexec/core/operation_state.hpp>
 #include <lexec/core/queries.hpp>
 #include <lexec/core/receiver.hpp>
+#include <lexec/core/scheduler.hpp>
 #include <lexec/core/sender.hpp>
 #include <lexec/detail/config.hpp>
 #include <lexec/detail/manual_variant.hpp>
@@ -112,7 +113,9 @@ struct pool_attrs {
 
 struct pool_sender {
     using sender_concept = sender_t;
-    using completion_signatures = lexec::completion_signatures<set_value_t(), set_stopped_t()>;
+
+    template <class Self, class... Env>
+    static auto get_completion_signatures() -> infallible_schedule_completions_t<Env...>;
 
     template <class Rcvr>
     pool_operation<Rcvr> connect(Rcvr rcvr) const noexcept(std::is_nothrow_move_constructible_v<Rcvr>) {
@@ -136,12 +139,7 @@ struct pool_operation : pool_task {
     void start() & noexcept { detail::enqueue(*pool, this); }
 
     static void execute_impl(pool_task *const task) noexcept {
-        auto &self = *static_cast<pool_operation *>(task);
-        if (lexec::get_stop_token(lexec::get_env(self.rcvr)).stop_requested()) {
-            lexec::set_stopped(static_cast<Rcvr &&>(self.rcvr));
-        } else {
-            lexec::set_value(static_cast<Rcvr &&>(self.rcvr));
-        }
+        detail::complete_schedule(static_cast<pool_operation *>(task)->rcvr);
     }
 
     thread_pool_impl *pool;

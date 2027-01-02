@@ -29,7 +29,14 @@ struct trampoline_scheduler;
 namespace detail {
 
 template <class Sch>
+struct unstoppable_scheduler;
+
+template <class Sch>
 inline constexpr bool same_thread_scheduler_v = is_one_of_v<Sch, inline_scheduler, trampoline_scheduler>;
+
+// Hiding the stop token from a schedule operation does not move it off the thread.
+template <class Sch>
+inline constexpr bool same_thread_scheduler_v<unstoppable_scheduler<Sch>> = same_thread_scheduler_v<Sch>;
 
 // SCHED-ATTRS: attributes of a sender that completes on Sch. The completion scheduler
 // is answered with or without the receiver's environment, so that joined behind these
@@ -216,8 +223,14 @@ struct result_tuples<completion_signatures<Sigs...>> {
     using type = unique_t<type_list<typename result_tuple_of<Sigs>::type...>>;
 };
 
+// Without an environment, the schedule operation's completions may be unknown, which
+// leaves continues_on's unknown too.
+template <class Sch, class ChildSigs, class FwdEnvs, class = void>
+struct continues_on_completions {};
+
 template <class Sch, class ChildSigs, class... FwdEnv>
-struct continues_on_completions {
+struct continues_on_completions<Sch, ChildSigs, type_list<FwdEnv...>,
+                                std::void_t<completion_signatures_of_t<schedule_result_t<Sch &>, FwdEnv...>>> {
     using schedule_sigs = completion_signatures_of_t<schedule_result_t<Sch &>, FwdEnv...>;
     static constexpr bool nothrow =
         gather_signatures_t<set_value_t, ChildSigs, is_nothrow_decay_copyable_t, all_of_t>::value and
@@ -288,7 +301,7 @@ struct continues_on_impls : default_impls {
     template <class Self, class... Env>
     using completions =
         typename continues_on_completions<data_of_t<Self>, child_completions_t<Self, 0, Env...>,
-                                          fwd_env_elsewhere<Env>...>::type;
+                                          type_list<fwd_env_elsewhere<Env>...>>::type;
 
     template <class Sch, class Child>
     static constexpr auto get_attrs(Sch const &sch, Child const &child) noexcept {

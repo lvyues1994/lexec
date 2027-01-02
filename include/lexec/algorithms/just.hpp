@@ -25,7 +25,7 @@ struct just_completions<SetTag, tuple_impl<Indices, Ts...>> {
 };
 
 template <class SetTag>
-struct just_impls : default_impls {
+struct just_impls : completes_where_started_impls {
     template <class Self, class... Env>
     using completions = typename just_completions<SetTag, data_of_t<Self>>::type;
 

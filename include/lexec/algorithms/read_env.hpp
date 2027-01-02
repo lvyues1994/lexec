@@ -26,7 +26,7 @@ struct read_env_completions<Query, type_list<Env>, std::enable_if_t<is_callable_
                           eptr_completion_if_t<not is_nothrow_callable_v<Query, Env const &>>>;
 };
 
-struct read_env_impls : default_impls {
+struct read_env_impls : completes_where_started_impls {
     template <class Self, class... Env>
     using completions = typename read_env_completions<data_of_t<Self>, type_list<Env...>>::type;
 

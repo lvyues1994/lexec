@@ -129,14 +129,21 @@ static_assert(std::is_same_v<completion_domain_in<set_value_t, pool_start, outer
 static_assert(std::is_same_v<completion_domain_in<void, pool_start, outer_env>, lexec::detail::pool_domain>);
 
 // Stopped and error completions come from the child, in that environment, and from the
-// schedule. Only a channel with one source names a completion scheduler.
+// schedule, which stops only when a stop can be requested. Only a channel with one source
+// names a completion scheduler.
 using run_loop_scheduler = lexec::detail::run_loop_scheduler;
+using stoppable_start_only =
+    lexec::env<start_only, lexec::prop<lexec::get_stop_token_t, lexec::inplace_stop_token>>;
 using value_start = decltype(lexec::starts_on(std::declval<run_loop_scheduler>(), lexec::just(1)));
-static_assert(std::is_same_v<completion_scheduler_in<lexec::set_stopped_t, value_start, start_only>, run_loop_scheduler>);
+static_assert(std::is_same_v<completion_scheduler_in<lexec::set_stopped_t, value_start, stoppable_start_only>,
+                             run_loop_scheduler>);
+static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<lexec::set_stopped_t>,
+                                      lexec::env_of_t<value_start>, start_only>);
 using stopped_start = decltype(lexec::starts_on(std::declval<run_loop_scheduler>(), lexec::just_stopped()));
 static_assert(not std::is_invocable_v<lexec::get_completion_scheduler_t<lexec::set_stopped_t>,
-                                      lexec::env_of_t<stopped_start>, start_only>);
-static_assert(std::is_same_v<completion_domain_in<lexec::set_stopped_t, stopped_start, start_only>, lexec::default_domain>);
+                                      lexec::env_of_t<stopped_start>, stoppable_start_only>);
+static_assert(std::is_same_v<completion_domain_in<lexec::set_stopped_t, stopped_start, stoppable_start_only>,
+                             lexec::default_domain>);
 using error_start = decltype(lexec::starts_on(lexec::inline_scheduler{}, lexec::just_error(1)));
 static_assert(std::is_same_v<completion_scheduler_in<lexec::set_error_t, error_start, start_only>, lexec::inline_scheduler>);
 static_assert(not std::is_invocable_v<lexec::get_completion_domain_t<lexec::set_stopped_t>, lexec::env_of_t<error_start>,
@@ -247,8 +254,6 @@ static_assert(std::is_same_v<completion_scheduler_in<set_value_t, same_thread_re
 
 // A loop closure connects its child again as an lvalue for each iteration, which the
 // stand-in for the child supports as the child does.
-using stoppable_start_only =
-    lexec::env<start_only, lexec::prop<lexec::get_stop_token_t, lexec::inplace_stop_token>>;
 using looped_return = same_thread_return<decltype(lexec::repeat_n(1))>;
 static_assert(std::is_same_v<completion_domain_in<lexec::set_stopped_t, looped_return, stoppable_start_only>,
                              lexec::default_domain>);

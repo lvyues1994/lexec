@@ -9,8 +9,14 @@
 
 namespace {
 
+using stoppable_env = lexec::prop<lexec::get_stop_token_t, lexec::inplace_stop_token>;
+
+// Scheduling cannot fail, and completes with stopped only when a stop can be requested.
 static_assert(lexec::is_scheduler_v<lexec::detail::pool_scheduler>);
-static_assert(std::is_same_v<lexec::completion_signatures_of_t<lexec::detail::pool_sender>,
+static_assert(lexec::is_dependent_sender_v<lexec::detail::pool_sender>);
+static_assert(std::is_same_v<lexec::completion_signatures_of_t<lexec::detail::pool_sender, lexec::env<>>,
+                             lexec::completion_signatures<lexec::set_value_t()>>);
+static_assert(std::is_same_v<lexec::completion_signatures_of_t<lexec::detail::pool_sender, stoppable_env>,
                              lexec::completion_signatures<lexec::set_value_t(), lexec::set_stopped_t()>>);
 
 template <class Sch>

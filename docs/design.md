@@ -31,7 +31,7 @@ C++17 是这个模型能成立的最低标准，因为有**保证拷贝消除**�
 - **没有 concepts**：用检测惯用法加 `constexpr bool` 变量模板（`is_sender_v`、`is_receiver_of_v`）约束，在 `connect` / `sync_wait` 入口用 `static_assert` 给出可读的报错。
 - **没有 `std::stop_token`**：自行实现 `inplace_stop_source/token/callback` 和 `never_stop_token`。
 - **没有 consteval 和 constexpr 异常**：completion signatures 在类型层面用 `decltype` 计算。
-- **没有协程**：核心库不含 `task` / `as_awaitable`。协程由可选的桥 `lexec/coro/co2.hpp` 对接 co2（C++14 无栈协程库，协议与 C++20 协程同形），见「协程桥」。
+- **没有协程**：lexec 不使用 C++20 协程。协程支持建在 co2（C++14 无栈协程库，协议与 C++20 协程同形）之上：核心库只含与协程无关的 `affine` 和 `task_scheduler`；`task`、`as_awaitable` 等放在需要 co2 的可选头文件里，见「协程桥」和实施计划的阶段 6。
 - **`[[no_unique_address]]` 是 C++20 特性**：GCC 和 Clang 在 C++17 模式下作为扩展支持，统一封装为 `LEXEC_NO_UNIQUE_ADDRESS`。Clang 18 在嵌套聚合初始化含这种空成员的类型时会崩溃，所以 `detail::tuple` 对空元素改用空基类优化，只有通过构造函数初始化的成员才使用这个宏。保证拷贝消除不适用于 `[[no_unique_address]]` 成员和基类子对象，所以框架只对空的算法状态使用这个宏；不可移动的状态（如 `let_*` 的状态）以普通成员从 prvalue 原地构造。存放子操作的 `inner_ops` 使用 `LEXEC_IMMOVABLE_NO_UNIQUE_ADDRESS`：MSVC 在 `/O2` 下对这种原地构造的 `[[msvc::no_unique_address]]` 成员会写出对象边界（C4789），所以该宏在 MSVC 上为空。MSVC 19.44 还有一个布局错误：类有非空基类、且第一个成员是 `[[msvc::no_unique_address]]` 的空成员时，其后的成员会被放在偏移 0，与基类重叠，Debug 和 Release 都如此；所以派生类里这类成员不放在最前面。
 
 ## 分层架构
@@ -168,6 +168,12 @@ struct then_op {
 
 就地完成的 sender（`just`、`read_env`，以及 `inline_scheduler` 和 `trampoline_scheduler` 的调度 sender）在启动它的执行代理上完成，因此按 cplusplus/sender-receiver#365 以 `get_start_scheduler(env)` 报告完成调度器，而不是 `get_scheduler(env)`；用 `write_env` 只改写其中一个时两者会不同。只有 `get_scheduler` 的环境不能让这类 sender 报告完成调度器。环境自身不回答 `get_domain` 时，`get_domain(env)` 取启动调度器的完成域。按 cplusplus/sender-receiver#387，两者都有时必须是同一个域，否则 `get_domain` 编译失败；同样，属性同时回答某个完成标签的完成域和完成调度器时，完成域必须是该调度器的域。调度器的域是对它调用 `get_completion_domain<set_value_t>` 的结果：调度器自己说出的域，不说时为 `default_domain`。`hide_sched_env` 同时隐藏 `get_scheduler`、`get_start_scheduler` 和 `get_domain`，向调度器询问自身时不会递归回到环境。
 
+调度到 `run_loop`（LWG4476）、`static_thread_pool`（与 stdexec 相同）和 `trampoline_scheduler` 不会失败：只有接收者的 stop token 可能请求停止时，调度 sender 才报告 `set_stopped_t()`，否则只有 `set_value_t()`；没有环境时它的完成签名未知，是依赖型 sender，以它为调度目标的 `continues_on` 也一样。`inline_scheduler` 只有 `set_value_t()`。`parallel_scheduler` 的后端可以报告错误，所以它的调度可能失败。
+
+`affine(sndr)`（`[exec.affine]`）在接收者的启动调度器上完成。它连接时才降级，没有环境时是依赖型 sender（cplusplus/sender-receiver#398），降级变换与其它算法一样接收 `set_value_t` 标签（#369）。子 sender 有 `affine()` 成员时降级为该成员的结果，否则为 `continues_on(sndr, sch)`，`sch` 是启动调度器；它的调度在接收者环境中可能以停止完成时，换成 `UNSTOPPABLE-SCHEDULER(sch)`，返回途中不响应停止请求。按 #385，启动调度器隐藏 stop token 后必须只以 `set_value_t()` 完成，否则（包括没有启动调度器）不能计算完成签名，有 `affine()` 成员的子 sender 也一样。`just`、`just_error`、`just_stopped`、`read_env` 和 `inline_scheduler` 的调度 sender 的 `affine()` 返回自身；`write_env` 在子 sender 有 `affine()` 且没有写入启动调度器时，返回子 sender 的 `affine()` 写入同一环境后的 sender。降级前，`affine` 以启动调度器及其域回答成功和停止完成的完成调度器和完成域；错误完成只在子 sender 有 `affine()`、或保存子 sender 的结果不会抛异常时才这样回答，否则 `continues_on` 可能在子 sender 完成的地方报告保存失败。启动调度器是同线程调度器时都不回答，此时它在子 sender 完成的地方完成，降级后的 `continues_on` 会回答。
+
+`task_scheduler`（`[exec.task.scheduler]`）擦除调度器的类型，构造时要求所持调度器是 `infallible-scheduler<env<>>`，即不能请求停止时只以 `set_value_t()` 完成（Mandates，编译期检查）。它的调度 sender 依环境只报告 `set_value_t()`，或再加 `set_stopped_t()`；完成调度器是这个 `task_scheduler`，域是它的 domain。相等比较看所持调度器：同类型时比较值，与其他类型的调度器比较时类型不同即不等。所持调度器连同后端不超过三个指针、对齐不超过指针且复制不抛异常时放在对象内部，否则用构造时的分配器分配一次，由副本共享；后端也保存这个分配器。它与 `parallel_scheduler` 共用同一套后端操作：每个操作就是 `receiver_proxy`，为后端预留 64 字节存储（`parallel_scheduler` 为 128 字节）。后端把 `connect(schedule(sch), WRAP-RCVR(r))` 建在这块存储里，放不下时用分配器分配；完成时先销毁它、释放存储，再完成 `r`（cplusplus/sender-receiver#392）。`WRAP-RCVR` 的环境只有 `get_stop_token`：`r` 的接收者用 `inplace_stop_token` 时就是它，否则是不会停止的 `inplace_stop_token`。调度 sender 的完成签名里没有错误，操作收到后端的 `set_error` 时调用 `std::terminate`，不能请求停止时收到 `set_stopped` 也一样（#403）。它的 domain 在任何策略下接管子 sender 在 `task_scheduler` 上完成的 `bulk_chunked` / `bulk_unchunked`（变换接收 `set_value_t` 标签，#370）。后端对所持调度器调用 `bulk_chunked(just-sndr-like, par, shape, f)` 或 `bulk_unchunked`，由那个调度器的 domain 决定怎样运行；值原样传下去（#389），函数抛出的异常成为错误（#388），`shape` 为 0 时不调用函数（#390）。
+
 `starts_on(sch, child)` 改变的是子任务的启动位置，不保证子任务也在那里完成。它的完成属性按完成的来源推导：成功完成来自子任务，在降级后的 `let_value` 给子任务的环境中询问，其中 `sch` 是启动调度器，域也是 `sch` 的；错误和停止完成还可能来自最初的调度操作（在转发环境中询问），错误完成也可能来自移动或连接子任务时抛出的异常（位于调度成功完成处）。完成域取各来源的公共域；只有单一来源的通道才报告完成调度器，因为同类型的两个调度器可以是不同的实例。只有错误和停止通道的查询需要计算完成签名，询问成功完成调度器时不会在缺少接收者查询的环境中实例化子任务的连接。接收者的 `get_env` 返回纯右值时，子任务连接时的环境持有它的副本，否则只借用它；完成调度器查询只拿到常量引用，分不出这两种情况，所以先在借用的环境中询问子任务，子任务不回答、而接收者环境能不抛异常地复制和移动时，再在持有副本的环境中询问。`let` 和 `write_env` 的接收者总是按值返回它们拼接出的环境，所以在这样的环境中直接用副本询问；嵌套的 `starts_on` 正是在这样的环境中被询问的，每层都两种各试一次会让编译开销随嵌套层数指数增长。这只是让只在连接时那种环境中作答的子任务也能作答：子任务的回答和它会以哪些方式完成，都不应随环境借用还是持有、sender 以右值还是常量左值连接而不同，lexec 推导完成来源时不区分这些。完成域只在类型上计算，按调用 `get_completion_domain` 时环境的值类别选择借用或持有。
 
 `let` 给第二个 sender 的 `SCHED-ENV` 与草案一致，只回答 `get_start_scheduler` 和 `get_domain`：它改变的是启动调度器，当前调度器 `get_scheduler` 仍来自接收者，`starts_on` 的子任务也一样。它的 `get_domain` 是调度器在接收者转发环境中的成功完成域，询问时隐藏该环境的调度器和域（`HIDE-SCHED`，cplusplus/sender-receiver#379），调度器什么都不说时为 `default_domain`，外层命名的域不会透到它旁边。调度器自己回答的 `get_domain`（草案现行文字的 `SCHED-ENV` 用它）不再采用：它未必是调度器完成的地方，会与 cplusplus/sender-receiver#387 的一致性要求冲突。前驱不报告该通道的完成调度器时（`let-env` 的第 2、3 种情况），第二个 sender 是在前驱完成的地方启动的，不是 `let` 操作启动的地方，所以接收者的启动调度器和域都不透给它，第 2 种情况只给出前驱的完成域；接收者的当前调度器仍然透过（cplusplus/sender-receiver#378）。`continues_on` 的调度操作同样在前驱完成处启动，其环境也不含接收者的启动调度器和域。若 `continues_on` 的目标是 `inline_scheduler` 或 `trampoline_scheduler`，调度操作在前驱完成的地方启动并就地完成，不会切回外层的启动线程。所以成功完成的调度器和域都取前驱的；前驱不说时它也不回答，不以目标调度器本身作答，否则所答调度器的域取自环境，可能与前驱报告的完成域不一致。它做事的地方同样是前驱完成处：有成功完成的域时在那里定制，前驱没有成功完成的域时，取错误和停止完成的共同域（cplusplus/sender-receiver#380 要求没有成功完成时也能找到定制）。错误和停止通道按来源推导：来源是前驱以同样方式完成；调度本身也可能这样完成时（例如有可停止的 stop token 时 trampoline 可能停止），是前驱任一方式的完成；对错误，还有保存前驱的值时可能抛出的异常。与 `starts_on` 一样，只有一个来源时才报告完成调度器，完成域取各来源的共同域；这些查询会计算前驱的完成签名。目标是其它调度器时，前驱的错误要等调度完成后才送达，调度本身也可能在未指定的执行代理上失败，所以 `continues_on` 不转发前驱关于错误完成位置的回答。
@@ -181,6 +187,7 @@ struct then_op {
 以下操作需要分配存储：
 
 - `spawn` / `spawn_future`：op 的生命周期脱离调用者的栈，依次选用传入环境的分配器、sender 属性的分配器、`std::allocator`。
+- `task_scheduler`：所持调度器连同后端超过三个指针或复制可能抛异常时，构造时用传入的分配器分配一次，副本共享；后端预留的 64 字节放不下所持调度器的操作时，每次操作用同一个分配器分配，完成前释放。lexec 自己的调度器都放得进对象，调度操作也放得进预留存储；bulk 操作通常放不下。
 - `any_sender`（含 `any_sender_of` 和 `any_scheduler` 的调度 sender）：每层擦除在 `connect` 时为真实子操作分配一次。直接查询接收者环境的 `get_allocator`，无需列入擦除查询，也不会因此向子操作公开。没有该查询时用全局 `operator new`，不查 sender 属性。
 
 擦除虚表给出子操作的大小、对齐和原位构造、启动、析构入口。分配器须能重绑到 `std::byte`；计入对齐余量后长度溢出或超过 `max_size` 时抛 `std::bad_array_new_length`，禁异常时终止。分配时借用左值环境、原位持有值环境。先析构子操作，再用同一分配器和原始指针、长度释放；构造失败只回收已分配的块。外部资源须存活到释放，并允许在销毁操作的线程上释放。
@@ -233,6 +240,8 @@ struct then_op {
 - 计数作用域的 `join()`：接收者环境没有 `get_start_scheduler` 时，在结束最后一个关联的线程上直接完成；标准此时不能连接。
 - `spawn_future`：交付遵循 C++26 工作草案 `[exec.spawn.future]` §9–14。只有消费和转发 `request_stop()` 返回后的停止尝试都先于任务完成，消费者才提前收到 `set_stopped`；否则交付任务的实际结果（值、错误或任务自身的停止）。提前结束消费时，这里仍保留共享状态和作用域关联，直到任务实际完成。
 - `inplace_stop_source::request_stop` 允许正在执行的回调销毁这个 source（连同还没执行的回调），之后不再访问它；co2 的 `stop_source` 也有这一保证，标准没有写。`when_all`、`when_any`、`stop-when`、`any_sender_of` 都按标准的写法把接收者的停止请求转发给操作自己的 source，子操作若在这次请求里同步完成，接收者可以立即销毁整个操作，source 也随之销毁。stdexec 在 `when_all` / `when_any` 里改为转发期间多占一个计数；照此实现时 TSan 发现，这次加一若落在计数归零之后，操作会完成两次，所以这里在 source 一侧解决，转发方只调用 `request_stop`。
+- `affine` 降级前以启动调度器及其域回答完成调度器和完成域（错误完成的条件见上文）；草案的默认属性转发子 sender 的回答，那不是 `affine` 完成的地方。需要 `UNSTOPPABLE-SCHEDULER` 时，降级后的 sender 按草案以这个包装作完成调度器，类型与降级前的回答不同，域相同。
+- `task_scheduler` 的后端用所持调度器的 `bulk_chunked` / `bulk_unchunked` 运行 bulk 作业，分块由那个调度器决定；草案写成 `bulk(just-sndr-like, par, num_chunks, fn)`，由后端选定等长的块。
 - `parallel_scheduler` 的后端接口以 `lexec::span<std::byte>` 代替 `std::span<std::byte>`：后端是编译进运行时的虚函数，其签名不能随语言模式改变。`receiver_proxy::try_query` 只在接收者的 stop token 本身是 `inplace_stop_token` 时返回它，其余情况返回 `nullopt`（标准允许由实现决定）。关闭异常时，完成签名里没有 `exception_ptr`，后端若报告错误则调用 `std::terminate`。
 - 线程池上的 `bulk` 系列把前驱的值移动存入 op state，向下游发送的是这些衰变后的值（标准允许「值或其衰变副本」）；它的 `bulk_unchunked` 每次领取一批下标，仍逐个下标调用函数，但不保证每个下标各在一个执行代理上（标准对此只是推荐做法）。
 
@@ -281,10 +290,10 @@ lexec/
     algorithms/  just.hpp then.hpp let.hpp read_env.hpp write_env.hpp into_variant.hpp
                  stopped_as.hpp sync_wait.hpp when_all.hpp continues_on.hpp starts_on.hpp bulk.hpp
                  associate.hpp spawn.hpp（spawn / spawn_future） stop_when.hpp
-                 repeat.hpp（repeat_until / repeat / repeat_n） ...
+                 repeat.hpp（repeat_until / repeat / repeat_n） affine.hpp ...
     scopes/      counting_scope.hpp（scope 概念、simple_counting_scope、counting_scope）
     schedulers/  run_loop.hpp inline_scheduler.hpp static_thread_pool.hpp parallel_scheduler.hpp
-                 trampoline_scheduler.hpp
+                 trampoline_scheduler.hpp task_scheduler.hpp
     coro/        co2.hpp（与 co2 协程库的桥，可选）
   src/           static_thread_pool.cpp parallel_scheduler.cpp（默认后端） bwos_queue.hpp（运行时库的私有实现）
   tests/         按层组织，含 static_assert 编译期测试、头文件自包含检查和 -O2 汇编比对；
@@ -376,6 +385,16 @@ lexec/
     - 循环不报告完成调度器；完成 domain 是可能发出该完成的各处的公共 domain：值完成来自子 sender 的值完成（`repeat_n` 另有计数为 0 时的启动处），错误来自子 sender 的错误和值完成（重新 connect 的异常在后者里发出），停止来自子 sender 的停止、值完成和启动处。
 
   在此之前先完成了与 co2 协程库的桥，见「协程桥」。
+
+**阶段 6：协程（基于 co2）**
+
+- lexec 不使用 C++20 协程，`[exec.coro.util]` 的功能用 co2 的协程核心实现：帧、句柄、`CO2_*` 宏和含完成通道的等待协议。
+- 内容：
+  - C0（核心库，不依赖 co2）：`affine` 与 `task_scheduler`；`run_loop`（LWG4476）和 `static_thread_pool` 的调度改为不会失败，可以作为它们的启动调度器。
+  - C1（`lexec/coro/`，需要 co2）：`as_awaitable(sndr, promise)`、`with_awaitable_senders<P>` 和 `as_sender(awaitable)`；协程桥里等待 sender 的部分改用 `as_awaitable`。
+  - C2（`lexec/coro/`）：`task<T, Environment>`。默认在 `task_scheduler` 上启动，每次等待都经过 `affine`，`start_scheduler_type` 为 `inline_scheduler` 时不经过；promise 同时提供 co2 的 `get_stop_token()`，第一次询问时才建 `co2::stop_source` 并转发 lexec 的停止请求。
+- 已知约束：co2 的挂起点不能在 `try` 里，所以协程体内捕获不到被等待 sender 的错误，`set_error` 直接结束 task；co2 的错误通道固定为 `co2::Error`，带类型的 `error_types` 要从 awaiter 旁路传给 promise；task 的 promise 需要更大的 awaiter 槽（co2 的 `detail::AwaitStorageSize`），才能把 `affine` 之后的 op state 放在帧里。
+- 验收：C0 的调度与 bulk 测试、`task_scheduler` 对 lexec 调度器不分配的测试；C1、C2 各自的值、错误、停止通道测试，以及在 `run_loop`、线程池之间往返后回到启动调度器的测试。
 
 ## 风险
 

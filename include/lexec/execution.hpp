@@ -20,6 +20,7 @@
 #include <lexec/framework/basic_sender.hpp>
 #include <lexec/framework/sender_adaptor_closure.hpp>
 
+#include <lexec/algorithms/affine.hpp>
 #include <lexec/algorithms/associate.hpp>
 #include <lexec/algorithms/bulk.hpp>
 #include <lexec/algorithms/continues_on.hpp>
@@ -43,4 +44,5 @@
 #include <lexec/schedulers/parallel_scheduler.hpp>
 #include <lexec/schedulers/run_loop.hpp>
 #include <lexec/schedulers/static_thread_pool.hpp>
+#include <lexec/schedulers/task_scheduler.hpp>
 #include <lexec/schedulers/trampoline_scheduler.hpp>
