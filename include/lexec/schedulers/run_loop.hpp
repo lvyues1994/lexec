@@ -7,7 +7,6 @@
 #include <lexec/core/queries.hpp>
 #include <lexec/core/scheduler.hpp>
 #include <lexec/core/sender.hpp>
-#include <lexec/detail/config.hpp>
 #include <lexec/detail/meta.hpp>
 
 #include <cassert>
@@ -58,10 +57,12 @@ struct run_loop_attrs {
     run_loop *loop;
 };
 
+// Scheduling onto a run_loop cannot fail (LWG 4476).
 struct run_loop_sender {
     using sender_concept = sender_t;
-    using completion_signatures = concat_t<lexec::completion_signatures<set_value_t(), set_stopped_t()>,
-                                           eptr_completion_if_t<true>>;
+
+    template <class Self, class... Env>
+    static auto get_completion_signatures() -> infallible_schedule_completions_t<Env...>;
 
     template <class Rcvr>
     run_loop_operation<Rcvr> connect(Rcvr rcvr) const noexcept(std::is_nothrow_move_constructible_v<Rcvr>) {
@@ -86,8 +87,8 @@ struct run_loop {
     detail::run_loop_scheduler get_scheduler() noexcept { return detail::run_loop_scheduler{this}; }
 
     // Executes queued work until finish() has been called and the queue is empty.
-    void run();
-    void finish();
+    void run() noexcept;
+    void finish() noexcept;
 
 private:
     template <class Rcvr>
@@ -95,8 +96,8 @@ private:
 
     enum class loop_state : std::uint8_t { starting, running, finishing, finished };
 
-    void push_back(detail::run_loop_task *task);
-    detail::run_loop_task *pop_front();
+    void push_back(detail::run_loop_task *task) noexcept;
+    detail::run_loop_task *pop_front() noexcept;
 
     std::mutex mutex;
     std::condition_variable cv;
@@ -116,25 +117,10 @@ struct run_loop_operation : run_loop_task {
 
     run_loop_operation(run_loop_operation &&) = delete;
 
-    void start() & noexcept {
-#if LEXEC_HAS_EXCEPTIONS
-        try {
-            loop->push_back(this);
-        } catch (...) {
-            lexec::set_error(static_cast<Rcvr &&>(rcvr), std::current_exception());
-        }
-#else
-        loop->push_back(this);
-#endif
-    }
+    void start() & noexcept { loop->push_back(this); }
 
     static void execute_impl(run_loop_task *task) noexcept {
-        auto &self = *static_cast<run_loop_operation *>(task);
-        if (lexec::get_stop_token(lexec::get_env(self.rcvr)).stop_requested()) {
-            lexec::set_stopped(static_cast<Rcvr &&>(self.rcvr));
-        } else {
-            lexec::set_value(static_cast<Rcvr &&>(self.rcvr));
-        }
+        detail::complete_schedule(static_cast<run_loop_operation *>(task)->rcvr);
     }
 
     run_loop *loop;
@@ -149,7 +135,7 @@ inline run_loop::~run_loop() {
     }
 }
 
-inline void run_loop::run() {
+inline void run_loop::run() noexcept {
     {
         auto const lock = std::lock_guard<std::mutex>{mutex};
         assert(state == loop_state::starting or state == loop_state::finishing);
@@ -164,14 +150,14 @@ inline void run_loop::run() {
 
 // Notifying while holding the lock matters: once it is released, the thread in run()
 // may return and destroy this loop.
-inline void run_loop::finish() {
+inline void run_loop::finish() noexcept {
     auto const lock = std::lock_guard<std::mutex>{mutex};
     assert(state == loop_state::starting or state == loop_state::running);
     state = loop_state::finishing;
     cv.notify_all();
 }
 
-inline void run_loop::push_back(detail::run_loop_task *const task) {
+inline void run_loop::push_back(detail::run_loop_task *const task) noexcept {
     auto const lock = std::lock_guard<std::mutex>{mutex};
     task->next = nullptr;
     if (tail == nullptr) {
@@ -183,7 +169,7 @@ inline void run_loop::push_back(detail::run_loop_task *const task) {
     cv.notify_one();
 }
 
-inline detail::run_loop_task *run_loop::pop_front() {
+inline detail::run_loop_task *run_loop::pop_front() noexcept {
     auto lock = std::unique_lock<std::mutex>{mutex};
     cv.wait(lock, [this] { return head != nullptr or state == loop_state::finishing; });
     if (head == nullptr) {

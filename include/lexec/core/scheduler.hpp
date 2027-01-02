@@ -1,10 +1,12 @@
 #pragma once
 
+#include <lexec/core/completion_signatures.hpp>
 #include <lexec/core/completion_tags.hpp>
 #include <lexec/core/env.hpp>
 #include <lexec/core/queries.hpp>
 #include <lexec/core/sender.hpp>
 #include <lexec/detail/meta.hpp>
+#include <lexec/stop_token.hpp>
 
 #include <type_traits>
 
@@ -54,5 +56,36 @@ inline constexpr bool is_scheduler_impl_v<Sch, true> =
 // inline scheduler completes wherever it is started, which only the receiver knows.
 template <class Sch>
 inline constexpr bool is_scheduler_v = detail::is_scheduler_impl_v<detail::remove_cvref_t<Sch>>;
+
+namespace detail {
+
+// What a schedule operation that cannot fail completes with: stopped only when a stop can
+// be requested, as run_loop's (LWG 4476). Without an environment that is unknown, so such
+// a schedule sender is dependent.
+template <class EnvList>
+struct infallible_schedule_completions {};
+
+template <class Env>
+struct infallible_schedule_completions<type_list<Env>> {
+    using type = std::conditional_t<is_unstoppable_token_v<stop_token_of_t<Env>>, completion_signatures<set_value_t()>,
+                                    completion_signatures<set_value_t(), set_stopped_t()>>;
+};
+
+template <class... Env>
+using infallible_schedule_completions_t = typename infallible_schedule_completions<type_list<Env...>>::type;
+
+// Completes such an operation once it runs on its scheduler's execution resource.
+template <class Rcvr>
+void complete_schedule(Rcvr &rcvr) noexcept {
+    if constexpr (not is_unstoppable_token_v<stop_token_of_t<env_of_t<Rcvr>>>) {
+        if (lexec::get_stop_token(lexec::get_env(rcvr)).stop_requested()) {
+            lexec::set_stopped(static_cast<Rcvr &&>(rcvr));
+            return;
+        }
+    }
+    lexec::set_value(static_cast<Rcvr &&>(rcvr));
+}
+
+} // namespace detail
 
 } // namespace lexec

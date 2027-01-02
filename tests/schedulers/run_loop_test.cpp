@@ -6,16 +6,17 @@
 
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
 
+// Without a stop token a receiver need not accept stopped: scheduling onto a run_loop
+// cannot fail (LWG 4476), so it completes with a value only.
 struct append_receiver {
     using receiver_concept = lexec::receiver_t;
 
     void set_value() && noexcept { order->push_back(id); }
-    void set_stopped() && noexcept {}
-    void set_error(std::exception_ptr) && noexcept {}
 
     std::vector<int> *order;
     int id;
@@ -26,12 +27,18 @@ struct stop_env {
     lexec::inplace_stop_token token;
 };
 
+using run_loop_sender = lexec::schedule_result_t<lexec::detail::run_loop_scheduler>;
+static_assert(lexec::is_dependent_sender_v<run_loop_sender>);
+static_assert(std::is_same_v<lexec::completion_signatures_of_t<run_loop_sender, lexec::env<>>,
+                             lexec::completion_signatures<lexec::set_value_t()>>);
+static_assert(std::is_same_v<lexec::completion_signatures_of_t<run_loop_sender, stop_env>,
+                             lexec::completion_signatures<lexec::set_value_t(), lexec::set_stopped_t()>>);
+
 struct stoppable_receiver {
     using receiver_concept = lexec::receiver_t;
 
     void set_value() && noexcept { ++log->value_count; }
     void set_stopped() && noexcept { ++log->stopped_count; }
-    void set_error(std::exception_ptr) && noexcept { ++log->error_count; }
     stop_env get_env() const noexcept { return stop_env{token}; }
 
     lexec_test::completion_log *log;

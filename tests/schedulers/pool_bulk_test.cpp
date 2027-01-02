@@ -72,7 +72,7 @@ static_assert(std::is_same_v<completion_signatures_of_t<decltype(std::declval<po
                                                                  lexec::then(value_of_seven{}) |
                                                                  lexec::bulk(lexec::par, 4, ignore_index{})),
                                                         lexec::env<>>,
-                             completion_signatures<set_value_t(int), set_stopped_t()>>);
+                             completion_signatures<set_value_t(int)>>);
 
 // Records which indices, and which chunks, the function saw.
 struct coverage {
