@@ -1,6 +1,7 @@
 #include "../support/loop_thread.hpp"
 
 #include <lexec/coro/task.hpp>
+#include <lexec/coro/with_awaitable_senders.hpp>
 #include <lexec/execution.hpp>
 
 #include <co2/co2.hpp>
@@ -475,6 +476,23 @@ TEST_CASE("an exception that escapes the body ends the task as an exception_ptr"
 
 // ---- Awaiting a task in a task ----
 
+auto pick(int &target) CO2_BEG(lexec::task<int &>, (target)) {
+    CO2_RETURN(target);
+}
+CO2_END
+
+auto refer(int &target) CO2_BEG(lexec::task<bool>, (target), int other{}; std::reference_wrapper<int> seen{other};) {
+    CO2_AWAIT_SET(seen, pick(target));
+    CO2_RETURN(&seen.get() == &target);
+}
+CO2_END
+
+TEST_CASE("awaiting a task<T&> gives the reference") {
+    auto target = 0;
+    auto [same] = lexec::sync_wait(refer(target)).value();
+    CHECK(same);
+}
+
 auto inner_fails() CO2_BEG((lexec::task<int, code_errors>), ()) {
     CO2_AWAIT(lexec::just_error(std::make_error_code(std::errc::bad_message)));
     CO2_RETURN(0);
@@ -513,6 +531,145 @@ TEST_CASE("an awaited task's error or stop ends the awaiting task with it") {
         CHECK(log.stopped);
     }
     CHECK_FALSE(went_on);
+}
+
+// Counts the operations scheduled on a run_loop through it.
+struct counting_scheduler {
+    using scheduler_concept = lexec::scheduler_t;
+
+    auto schedule() const noexcept {
+        ++*count;
+        return lexec::schedule(sch);
+    }
+
+    friend bool operator==(counting_scheduler const &lhs, counting_scheduler const &rhs) noexcept {
+        return lhs.sch == rhs.sch;
+    }
+    friend bool operator!=(counting_scheduler const &lhs, counting_scheduler const &rhs) noexcept {
+        return not(lhs == rhs);
+    }
+
+    loop_scheduler sch;
+    int *count;
+};
+
+struct counting_env {
+    counting_scheduler query(lexec::get_start_scheduler_t) const noexcept { return sch; }
+
+    counting_scheduler sch;
+};
+
+struct on_counting_scheduler {
+    counting_env operator()(loop_scheduler sch) const noexcept { return {{sch, count}}; }
+
+    int *count;
+};
+
+struct nothing {
+    void operator()() const noexcept {}
+};
+
+auto await_a_task_then_a_sender(int &count, int &after_task)
+    CO2_BEG(lexec::task<>, (count, after_task), int value{};) {
+    CO2_AWAIT_SET(value, twice(1));
+    after_task = count;
+    CO2_AWAIT(lexec::then(lexec::just(), nothing{}));
+    CO2_RETURN();
+}
+CO2_END
+
+TEST_CASE("a task awaited on the same scheduler resumes the body without scheduling again") {
+    auto count = 0;
+    auto after_task = -1;
+    auto const log = run_in(await_a_task_then_a_sender(count, after_task), on_counting_scheduler{&count});
+    CHECK(log.values == 1);
+    CHECK(after_task == 0);
+    // A sender that does not say it completes where it starts is followed by a return.
+    CHECK(count == 1);
+}
+
+struct where_the_child_ran {
+    std::thread::id child;
+    std::thread::id after;
+};
+
+auto await_elsewhere(lexec_test::loop_thread &other)
+    CO2_BEG(lexec::task<where_the_child_ran>, (other), where_the_child_ran seen{};) {
+    elsewhere_scheduler::target = &other;
+    CO2_AWAIT_SET(seen.child, where_the_body_starts());
+    seen.after = std::this_thread::get_id();
+    CO2_RETURN(seen);
+}
+CO2_END
+
+TEST_CASE("a task awaited on another scheduler resumes the awaiting body on its own") {
+    lexec_test::loop_thread other;
+    auto [seen] = lexec::sync_wait(await_elsewhere(other)).value();
+    CHECK(seen.child == other.id());
+    CHECK(seen.after == std::this_thread::get_id());
+}
+
+struct elsewhere_with_code_errors {
+    using start_scheduler_type = elsewhere_scheduler;
+    using error_types = lexec::completion_signatures<lexec::set_error_t(std::error_code)>;
+};
+
+auto fail_elsewhere() CO2_BEG((lexec::task<int, elsewhere_with_code_errors>), ()) {
+    CO2_AWAIT(lexec::just_error(std::make_error_code(std::errc::broken_pipe)));
+    CO2_RETURN(0);
+}
+CO2_END
+
+auto stop_elsewhere() CO2_BEG((lexec::task<int, elsewhere_environment>), ()) {
+    CO2_AWAIT(lexec::just_stopped());
+    CO2_RETURN(0);
+}
+CO2_END
+
+auto await_failing_elsewhere(std::thread::id &ended_on) CO2_BEG((lexec::task<int, code_errors>), (ended_on), int v{};) {
+    CO2_AWAIT_SET(v, fail_elsewhere());
+    ended_on = std::this_thread::get_id();
+    CO2_RETURN(v);
+}
+CO2_END
+
+auto await_stopping_elsewhere(std::thread::id &ended_on) CO2_BEG(lexec::task<int>, (ended_on), int v{};) {
+    CO2_AWAIT_SET(v, stop_elsewhere());
+    ended_on = std::this_thread::get_id();
+    CO2_RETURN(v);
+}
+CO2_END
+
+TEST_CASE("the error or stop of a task awaited on another scheduler ends the awaiting task") {
+    lexec_test::loop_thread other;
+    elsewhere_scheduler::target = &other;
+    auto ended_on = std::thread::id{};
+    SUBCASE("error") {
+        auto const log = run(await_failing_elsewhere(ended_on));
+        CHECK(log.errors == 1);
+        CHECK(log.code == std::errc::broken_pipe);
+        CHECK(log.completed_on == std::this_thread::get_id());
+    }
+    SUBCASE("stop") {
+        auto const log = run(await_stopping_elsewhere(ended_on));
+        CHECK(log.stopped);
+        CHECK(log.completed_on == std::this_thread::get_id());
+    }
+    CHECK(ended_on == std::thread::id{});
+}
+
+auto depth(int n) CO2_BEG(lexec::task<int>, (n), int below{};) {
+    if (n == 0) {
+        CO2_RETURN(0);
+    }
+    CO2_AWAIT_SET(below, depth(n - 1));
+    CO2_RETURN(below + 1);
+}
+CO2_END
+
+TEST_CASE("awaiting a long chain of tasks that complete at once does not deepen the stack") {
+    auto [levels] = lexec::sync_wait(depth(20000)).value();
+    CHECK(levels == 20000);
 }
 
 // ---- co2 awaitables ----
@@ -559,6 +716,62 @@ TEST_CASE("a task on an inline scheduler awaits a co2 Task where it is, with the
         // The operation is gone: co2's stop source, still registered, would be a use after free.
         CHECK(source.request_stop());
     }
+}
+
+// A co2 coroutine outside lexec::task, as the probes of as_awaitable's tests: its promise awaits
+// through with_awaitable_senders, and gives co2 the stop token it is made with, which its
+// environment does not have. It runs at once, and stays at its final suspend point.
+struct co2_parent {
+    struct promise_type : lexec::with_awaitable_senders<promise_type> {
+        template <class... Args>
+        explicit promise_type(co2::stop_token const &token_, Args &&...) noexcept : token(token_) {}
+
+        co2_parent get_return_object() noexcept {
+            return co2_parent{co2::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        co2::suspend_never initial_suspend() noexcept { return {}; }
+        co2::suspend_always final_suspend() noexcept { return {}; }
+        void return_value(int v) noexcept { result = v; }
+        void return_stopped() noexcept {}
+#if LEXEC_HAS_EXCEPTIONS
+        void return_error(co2::Error) noexcept {}
+        void unhandled_exception() noexcept {}
+#endif
+        co2::stop_token get_stop_token() const noexcept { return token; }
+
+        co2::stop_token token;
+        int result = -1;
+    };
+
+    explicit co2_parent(co2::coroutine_handle<promise_type> const handle_) noexcept : handle(handle_) {}
+    co2_parent(co2_parent &&other) noexcept : handle(std::exchange(other.handle, {})) {}
+    co2_parent &operator=(co2_parent &&) = delete;
+
+    ~co2_parent() {
+        if (handle) {
+            handle.destroy();
+        }
+    }
+
+    co2::coroutine_handle<promise_type> handle;
+};
+
+auto child_probe(co2::stop_source &source) CO2_BEG((lexec::task<int, inline_environment>), (source), bool seen{};) {
+    CO2_AWAIT_SET(seen, stop_probe<co2::stop_source>{&source});
+    CO2_RETURN(seen ? 1 : 0);
+}
+CO2_END
+
+auto parent_of_a_task(co2::stop_token token, co2::stop_source &source) CO2_BEG(co2_parent, (token, source), int v{};) {
+    CO2_AWAIT_SET(v, child_probe(source));
+    CO2_RETURN(v);
+}
+CO2_END
+
+TEST_CASE("a task awaited in a co2 coroutine whose environment has no stop token takes co2's stop requests") {
+    co2::stop_source source;
+    auto const parent = parent_of_a_task(source.get_token(), source);
+    CHECK(parent.handle.promise().result == 1);
 }
 
 #if LEXEC_HAS_EXCEPTIONS

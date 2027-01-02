@@ -149,6 +149,18 @@ struct await_env_of<void> {
 template <class Promise>
 using await_env_t = typename await_env_of<Promise>::type;
 
+// The environment that what a promise's coroutine awaits sees, with the co2 stop token `token`
+// points to when it adds one.
+template <class Promise>
+await_env_t<Promise> make_await_env(Promise const &promise, [[maybe_unused]] coro::stop_token const *token) noexcept {
+    if constexpr (adds_co2_token_v<Promise>) {
+        return detail::join_env_with([&promise] { return detail::get_fwd_env(promise); },
+                                     [token] { return co2_token_env{token}; });
+    } else {
+        return detail::get_fwd_env(promise);
+    }
+}
+
 // Errors travel as a co2::Error: an error code as itself, anything else, with exceptions,
 // as an exception_ptr.
 template <class E>
@@ -384,10 +396,9 @@ struct sender_awaitable<Sndr, Promise, std::void_t<single_sender_value_t<Sndr, a
         if constexpr (std::is_void_v<Promise>) {
             return env_type{&token};
         } else if constexpr (adds_co2_token_v<Promise>) {
-            return detail::join_env_with([this] { return detail::get_fwd_env(std::as_const(*promise)); },
-                                         [this] { return co2_token_env{&token}; });
+            return make_await_env(std::as_const(*promise), &token);
         } else {
-            return detail::get_fwd_env(std::as_const(*promise));
+            return make_await_env(std::as_const(*promise), nullptr);
         }
     }
 

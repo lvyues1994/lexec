@@ -21,6 +21,9 @@
 // converts to, or else as an exception_ptr, when exceptions are enabled and error_types has one.
 // An error that can be neither does not compile. CO2_YIELD(lexec::with_error{e}) ends the task
 // with the error e.
+//
+// Awaiting a task in a task starts it by symmetric transfer, and when both tasks have the same
+// scheduler, resumes the awaiting body without scheduling again. A task<T&> gives its reference.
 
 #include <lexec/algorithms/affine.hpp>
 #include <lexec/core/completion_signatures.hpp>
@@ -448,6 +451,12 @@ inline constexpr bool runs_where_started_v =
     std::is_same_v<Sch, inline_scheduler> or is_env_start_scheduler_v<Sch, Env> or
     (std::is_same_v<Sch, task_scheduler> and scheduler_from_start_v<Sch, Env>);
 
+// A task completes on its scheduler. That is the start scheduler of the environment only when
+// it runs where it is started, on a scheduler that does not complete inline.
+template <class Sch, class Env>
+inline constexpr bool completes_on_start_scheduler_v =
+    runs_where_started_v<Sch, Env> and not std::is_same_v<Sch, inline_scheduler>;
+
 template <class Alloc, class Env>
 using allocator_from_env_t = decltype(Alloc(get_allocator(std::declval<Env const &>())));
 
@@ -606,6 +615,9 @@ inline constexpr bool is_co2_awaitable_in_v<Value, Promise, std::void_t<co2_awai
 template <class T, class Environment, class Rcvr>
 struct task_operation;
 
+template <class T, class Environment, class ParentPromise, bool Affine>
+struct task_awaiter_state;
+
 // ---- task::promise_type ([task.promise]) ----
 
 template <class T, class Environment>
@@ -732,6 +744,8 @@ private:
     friend struct task_completion_awaiter;
     template <class, class, class>
     friend struct task_operation;
+    template <class, class, class, bool>
+    friend struct task_awaiter_state;
 
     template <class Kept, class E>
     void keep_error(E &&error) noexcept {
@@ -886,6 +900,282 @@ private:
     task_starter<typename traits::start_scheduler_type, parent_env> starter;
 };
 
+// ---- Awaiting a task in a coroutine ----
+
+// Resumes the awaiting coroutine on its start scheduler.
+template <class ParentSch, class Self>
+struct task_return_hop {
+    static_assert(is_infallible_scheduler_v<ParentSch, env<>>,
+                  "lexec::task: a task awaited with affine schedules back onto the awaiting coroutine's start "
+                  "scheduler, which needs a schedule operation that completes with nothing but set_value_t()");
+
+    struct receiver {
+        using receiver_concept = receiver_t;
+
+        void set_value() && noexcept { self->resume_parent().resume(); }
+
+        Self *self;
+    };
+
+    template <class ParentEnv>
+    task_return_hop(ParentEnv const &parent_env, Self *const self)
+        : sch(get_start_scheduler(parent_env)), op(lexec::connect(lexec::schedule(sch), receiver{self})) {}
+
+    void start() noexcept { lexec::start(op); }
+
+    ParentSch sch;
+    connect_result_t<schedule_result_t<ParentSch const &>, receiver> op;
+};
+
+struct no_task_return_hop {
+    template <class ParentEnv, class Self>
+    no_task_return_hop(ParentEnv const &, Self *) noexcept {}
+};
+
+template <bool HopsBack, class ParentEnv, class Self>
+struct task_return_hop_for {
+    using type = no_task_return_hop;
+};
+
+template <class ParentEnv, class Self>
+struct task_return_hop_for<true, ParentEnv, Self> {
+    using type = task_return_hop<env_start_scheduler_t<ParentEnv>, Self>;
+};
+
+// An awaited task sees what any sender awaited there sees (as_awaitable): the forwarding
+// queries of the awaiting promise's environment, and the awaiting coroutine's co2 stop token
+// when that environment has none.
+template <class ParentPromise>
+using parent_env_t = await_env_t<ParentPromise>;
+
+template <class ParentPromise, bool = adds_co2_token_v<ParentPromise>>
+struct task_parent_env_box {
+    explicit task_parent_env_box(::co2::coroutine_handle<ParentPromise>) noexcept {}
+
+    parent_env_t<ParentPromise> parent_env_of(ParentPromise const &parent) const noexcept {
+        return make_await_env(parent, nullptr);
+    }
+};
+
+template <class ParentPromise>
+struct task_parent_env_box<ParentPromise, true> {
+    explicit task_parent_env_box(::co2::coroutine_handle<ParentPromise> const parent) noexcept
+        : parent_token{::co2::detail::stopTokenOf(parent)} {}
+
+    parent_env_t<ParentPromise> parent_env_of(ParentPromise const &parent) const noexcept {
+        return make_await_env(parent, &parent_token);
+    }
+
+    coro::stop_token parent_token;
+};
+
+// With affine, the awaiting coroutine resumes on its start scheduler: at once when the task
+// completes there, or else after scheduling there.
+template <class T, class Environment, class ParentPromise, bool Affine>
+inline constexpr bool hops_back_v =
+    Affine and not completes_on_start_scheduler_v<typename task_traits<T, Environment>::start_scheduler_type,
+                                                  parent_env_t<ParentPromise>>;
+
+template <class T, class Environment, class ParentPromise, bool Affine>
+struct task_awaiter_state final : task_handle_box<task_promise<T, Environment>>,
+                                  task_parent_env_box<ParentPromise>,
+                                  task_own_env_box<task_own_env_t<Environment, parent_env_t<ParentPromise>>>,
+                                  task_state<T, Environment> {
+    using traits = task_traits<T, Environment>;
+    using promise_type = task_promise<T, Environment>;
+    using parent_env = parent_env_t<ParentPromise>;
+    static constexpr bool hops_back = hops_back_v<T, Environment, ParentPromise, Affine>;
+    using return_hop = typename task_return_hop_for<hops_back, parent_env, task_awaiter_state>::type;
+
+    task_awaiter_state(::co2::coroutine_handle<promise_type> const coroutine,
+                       ::co2::coroutine_handle<ParentPromise> const parent_)
+        : task_handle_box<promise_type>(coroutine), task_parent_env_box<ParentPromise>(parent_),
+          task_own_env_box<task_own_env_t<Environment, parent_env>>(this->parent_env_of(parent_.promise())),
+          task_state<T, Environment>(&finish_task, this->parent_env_of(parent_.promise()), this->own_env),
+          parent(parent_), starter(this->sched, coroutine), hop(this->parent_env_of(parent_.promise()), this) {}
+
+    ~task_awaiter_state() {
+        if (outcome_error_kept) {
+            carrier().~Error();
+        }
+    }
+
+    // Returns the coroutine to transfer to.
+    ::co2::coroutine_handle<> start() noexcept {
+        this->handle.promise().state = this;
+        this->token = stop.open(lexec::get_stop_token(this->parent_env_of(parent.promise())));
+        if constexpr (decltype(starter)::schedules) {
+            starter.start();
+            return ::co2::noop_coroutine();
+        } else {
+            return this->handle;
+        }
+    }
+
+    // The awaiting coroutine resumes, or, when the task stopped and that coroutine's promise
+    // takes stops as the draft's does, the handle its unhandled_stopped() returns.
+    ::co2::coroutine_handle<> resume_parent() noexcept {
+        if (this->outcome == task_outcome::error) {
+            this->errors.visit([this](auto &error) noexcept {
+                ::new (static_cast<void *>(carrier_storage))
+                    ::co2::Error(hand_over_error(std::addressof(parent.promise()), static_cast<std::remove_reference_t<decltype(error)> &&>(error)));
+            });
+            outcome_error_kept = true;
+        } else if (this->outcome == task_outcome::stopped) {
+            if constexpr (stops_through_unhandled_stopped_v<ParentPromise>) {
+                return parent.promise().unhandled_stopped();
+            }
+        }
+        return parent;
+    }
+
+    ::co2::Completion completion() noexcept {
+        if (this->outcome == task_outcome::stopped) {
+            return ::co2::Completion::stopped();
+        }
+        if (this->outcome == task_outcome::error) {
+            return ::co2::Completion::error(static_cast<::co2::Error &&>(carrier()));
+        }
+        return ::co2::Completion::value();
+    }
+
+    T result() {
+        if (this->outcome == task_outcome::error) {
+            carrier().raise();
+        }
+        if (this->outcome == task_outcome::stopped) {
+#if LEXEC_HAS_EXCEPTIONS
+            throw coro::stopped_error{};
+#else
+            std::terminate();
+#endif
+        }
+        if constexpr (not std::is_void_v<T>) {
+            return this->value.take();
+        }
+    }
+
+private:
+    static ::co2::coroutine_handle<> finish_task(task_state<T, Environment> &state) noexcept {
+        auto &self = static_cast<task_awaiter_state &>(state);
+        self.stop.close();
+        self.co2_stop.close();
+        std::exchange(self.handle, {}).destroy();
+        if constexpr (hops_back) {
+            self.hop.start();
+            return ::co2::noop_coroutine();
+        } else {
+            return self.resume_parent();
+        }
+    }
+
+    ::co2::Error &carrier() noexcept { return *std::launder(reinterpret_cast<::co2::Error *>(carrier_storage)); }
+
+    static constexpr bool may_fail = list_size_v<typename traits::errors> != 0;
+
+    ::co2::coroutine_handle<ParentPromise> parent;
+    task_stop_link<typename traits::stop_source_type, stop_token_of_t<parent_env>> stop;
+    task_starter<typename traits::start_scheduler_type, parent_env> starter;
+    LEXEC_NO_UNIQUE_ADDRESS return_hop hop;
+    alignas(::co2::Error) unsigned char carrier_storage[may_fail ? sizeof(::co2::Error) : 1];
+    bool outcome_error_kept = false;
+};
+
+struct task_access {
+    template <class T, class Environment>
+    static auto release(task<T, Environment> &t) noexcept {
+        return std::exchange(t.handle, {});
+    }
+};
+
+// What co_await of a task awaits. co2 moves it into the awaiting frame first, so it holds the
+// task until await_suspend, and makes the task's operation there, at its final address.
+template <class T, class Environment, class ParentPromise, bool Affine>
+struct task_awaiter {
+    using state_type = task_awaiter_state<T, Environment, ParentPromise, Affine>;
+
+    task_awaiter(task<T, Environment> &&child_) noexcept : child(static_cast<task<T, Environment> &&>(child_)) {}
+    task_awaiter(task_awaiter &&other) noexcept : child(static_cast<task<T, Environment> &&>(other.child)) {}
+    task_awaiter &operator=(task_awaiter &&) = delete;
+
+    ~task_awaiter() {
+        if (started) {
+            state().~state_type();
+        }
+    }
+
+    static constexpr bool await_ready() noexcept { return false; }
+
+    template <class P>
+    ::co2::coroutine_handle<> await_suspend(::co2::coroutine_handle<P> const parent) {
+        static_assert(std::is_same_v<P, ParentPromise>,
+                      "lexec: task::as_awaitable(p) is awaited in the coroutine whose promise is p");
+        static_assert(handles_stopped_v<ParentPromise>,
+                      "lexec: a task can complete with set_stopped, but the awaiting promise has neither "
+                      "return_stopped() nor unhandled_stopped()");
+        static_assert(rename_t<typename task_traits<T, Environment>::errors,
+                               awaited_errors<ParentPromise>::template all_reach_promise_t>::value,
+                      "lexec: without exceptions, the errors of an awaited task must convert to co2::Error, as error "
+                      "codes do, unless the awaiting promise takes them itself, as a task's does");
+        auto *const awaited = ::new (static_cast<void *>(storage)) state_type(task_access::release(child), parent);
+        started = true;
+        return awaited->start();
+    }
+
+    ::co2::Completion await_completion() noexcept { return state().completion(); }
+
+    T await_resume() { return state().result(); }
+
+private:
+    state_type &state() noexcept { return *std::launder(reinterpret_cast<state_type *>(storage)); }
+
+    task<T, Environment> child;
+    alignas(state_type) unsigned char storage[sizeof(state_type)];
+    bool started = false;
+};
+
+// task.affine(): the task, then a return to the start scheduler of the environment it is
+// connected in, unless it completes there anyway. Awaited, it starts the task by symmetric
+// transfer.
+template <class T, class Environment>
+struct task_affine_sender {
+    using sender_concept = sender_t;
+    using traits = task_traits<T, Environment>;
+
+    template <class Env>
+    static constexpr bool stays_v = completes_on_start_scheduler_v<typename traits::start_scheduler_type, Env>;
+
+    template <class Env, bool = stays_v<Env>>
+    struct lowered {
+        using type = task<T, Environment>;
+    };
+
+    template <class Env>
+    struct lowered<Env, false> {
+        using type = decltype(return_to_start(std::declval<task<T, Environment>>(), std::declval<Env const &>()));
+    };
+
+    template <class Self, class Env>
+    static auto get_completion_signatures() -> completion_signatures_of_t<typename lowered<Env>::type, Env>;
+
+    template <class Rcvr>
+    auto connect(Rcvr rcvr) && {
+        if constexpr (stays_v<env_of_t<Rcvr>>) {
+            return static_cast<task<T, Environment> &&>(child).connect(static_cast<Rcvr &&>(rcvr));
+        } else {
+            auto lowered_sender = return_to_start(static_cast<task<T, Environment> &&>(child), lexec::get_env(rcvr));
+            return lexec::connect(static_cast<decltype(lowered_sender) &&>(lowered_sender), static_cast<Rcvr &&>(rcvr));
+        }
+    }
+
+    template <class Promise>
+    task_awaiter<T, Environment, Promise, true> as_awaitable(Promise &) && noexcept {
+        return {static_cast<task<T, Environment> &&>(child)};
+    }
+
+    task<T, Environment> child;
+};
+
 } // namespace detail
 
 // A coroutine task as a sender ([exec.task]): see the top of this header.
@@ -917,8 +1207,21 @@ public:
         return {std::exchange(handle, {}), static_cast<Rcvr &&>(rcvr)};
     }
 
+    // co_await of a task in a coroutine whose promise is p starts it by symmetric transfer
+    // (cplusplus/sender-receiver#407), in p's environment; the awaiting coroutine resumes where
+    // the task completes.
+    template <class Promise>
+    detail::task_awaiter<T, Environment, Promise, false> as_awaitable(Promise &) && noexcept {
+        return {static_cast<task &&>(*this)};
+    }
+
+    // What affine(task) becomes: the awaiting coroutine resumes on its start scheduler, at once
+    // when the task completes there.
+    detail::task_affine_sender<T, Environment> affine() && noexcept { return {static_cast<task &&>(*this)}; }
+
 private:
     friend promise_type;
+    friend struct detail::task_access;
 
     explicit task(::co2::coroutine_handle<promise_type> const handle_) noexcept : handle(handle_) {}
 

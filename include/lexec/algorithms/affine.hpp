@@ -81,17 +81,25 @@ struct affine_return<Env, std::void_t<env_start_scheduler_t<Env>>> {
 template <class Child>
 using affine_member_t = decltype(std::declval<Child>().affine());
 
+// Runs child, then returns to the start scheduler.
+template <class Child, class Env, std::enable_if_t<affine_return<Env>::possible, int> = 0>
+constexpr auto return_to_start(Child &&child, Env const &env) {
+    if constexpr (affine_return<Env>::needs_unstoppable) {
+        using scheduler = typename affine_return<Env>::scheduler;
+        return continues_on(static_cast<Child &&>(child), unstoppable_scheduler<scheduler>{get_start_scheduler(env)});
+    } else {
+        return continues_on(static_cast<Child &&>(child), get_start_scheduler(env));
+    }
+}
+
 // A child that completes where it is started says so with an affine() member, and is
 // used as that returns it; any other completes, then returns to the start scheduler.
 template <class Child, class Env, std::enable_if_t<affine_return<Env>::possible, int> = 0>
 constexpr auto lower_affine(Child &&child, [[maybe_unused]] Env const &env) {
     if constexpr (is_detected_v<affine_member_t, Child>) {
         return static_cast<Child &&>(child).affine();
-    } else if constexpr (affine_return<Env>::needs_unstoppable) {
-        using scheduler = typename affine_return<Env>::scheduler;
-        return continues_on(static_cast<Child &&>(child), unstoppable_scheduler<scheduler>{get_start_scheduler(env)});
     } else {
-        return continues_on(static_cast<Child &&>(child), get_start_scheduler(env));
+        return return_to_start(static_cast<Child &&>(child), env);
     }
 }
 
