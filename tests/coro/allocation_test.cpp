@@ -1,6 +1,7 @@
 #include "../support/allocation_counter.hpp"
 
 #include <lexec/coro/co2.hpp>
+#include <lexec/coro/task.hpp>
 #include <lexec/execution.hpp>
 
 #include <co2/co2.hpp>
@@ -13,11 +14,33 @@
 #include <set>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 namespace {
 
 auto hop_many(lexec::detail::pool_scheduler sch, int count) CO2_BEG(co2::Task<int>, (sch, count), int i{};) {
+    for (i = 0; i < count; ++i) {
+        CO2_AWAIT(lexec::schedule(sch));
+    }
+    CO2_RETURN(count);
+}
+CO2_END
+
+auto hop_many_in_a_task(lexec::detail::pool_scheduler sch, int count) CO2_BEG(lexec::task<int>, (sch, count), int i{};) {
+    for (i = 0; i < count; ++i) {
+        CO2_AWAIT(lexec::schedule(sch));
+    }
+    CO2_RETURN(count);
+}
+CO2_END
+
+struct small_slot {
+    static constexpr std::size_t await_storage_size = 8 * sizeof(void *);
+};
+
+auto hop_many_in_a_small_task(lexec::detail::pool_scheduler sch, int count)
+    CO2_BEG((lexec::task<int, small_slot>), (sch, count), int i{};) {
     for (i = 0; i < count; ++i) {
         CO2_AWAIT(lexec::schedule(sch));
     }
@@ -80,6 +103,31 @@ TEST_CASE("awaiting schedule on a pool allocates nothing beyond the coroutine fr
     CHECK(co2::syncWait(hop_many(pool.get_scheduler(), 1000)) == 1000);
     auto const after = lexec_test::allocation_count();
     CHECK(after - before == std::size_t{1} + std::size_t{per_await} * 1000);
+}
+
+// Whether awaiting schedule on a pool in a task keeps the awaiter in the task's frame.
+template <class Task>
+constexpr bool keeps_schedule_in_frame() noexcept {
+    using promise = typename Task::promise_type;
+    using awaiter = std::remove_reference_t<decltype(std::declval<promise &>().await_transform(
+        lexec::schedule(std::declval<lexec::detail::pool_scheduler>())))>;
+    return co2::detail::AwaitSlot<promise::await_storage_size>::template isInline<awaiter>();
+}
+
+TEST_CASE("a task keeps the operation of an awaited sender in its frame, as its Environment sizes the room") {
+    auto pool = lexec::static_thread_pool{2};
+    wait_until_workers_started(pool);
+    auto const count_allocations = [](auto task) {
+        auto const before = lexec_test::allocation_count();
+        CHECK(std::get<0>(*lexec::sync_wait(std::move(task))) == 1000);
+        return lexec_test::allocation_count() - before;
+    };
+    constexpr auto per_await = keeps_schedule_in_frame<lexec::task<int>>() ? 0 : 1;
+    static_assert(not keeps_schedule_in_frame<lexec::task<int, small_slot>>(),
+                  "awaiting schedule on a pool outgrows eight pointers");
+    // The frame is allocated before the count starts.
+    CHECK(count_allocations(hop_many_in_a_task(pool.get_scheduler(), 1000)) == std::size_t{per_await} * 1000);
+    CHECK(count_allocations(hop_many_in_a_small_task(pool.get_scheduler(), 1000)) == 1000);
 }
 
 TEST_CASE("a co2 Task run as a sender allocates nothing beyond the coroutine frame") {

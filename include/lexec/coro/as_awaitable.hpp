@@ -176,8 +176,34 @@ template <class E, std::enable_if_t<is_co2_error_v<E>, int> = 0>
     }
 }
 
-template <class... Es>
-using all_co2_errors_t = std::bool_constant<(is_co2_error_v<Es> and ...)>;
+template <class Promise, class E>
+using take_awaited_error_t = decltype(std::declval<Promise &>().take_awaited_error(std::declval<E>()));
+
+// A promise that takes an awaited operation's error with its type, as lexec::task's does: an
+// error ends a co2 coroutine, which cannot catch it, so the promise keeps it and answers with
+// the co2::Error that the coroutine then ends with.
+template <class Promise, class E, bool = std::is_void_v<Promise>>
+inline constexpr bool takes_awaited_error_v = false;
+
+template <class Promise, class E>
+inline constexpr bool takes_awaited_error_v<Promise, E, false> = is_detected_v<take_awaited_error_t, Promise, E>;
+
+template <class Promise>
+struct awaited_errors {
+    template <class... Es>
+    using all_reach_promise_t = std::bool_constant<((is_co2_error_v<Es> or takes_awaited_error_v<Promise, Es>) and ...)>;
+};
+
+// How an awaited operation's error ends the awaiting coroutine: through the promise that takes
+// it, or as a co2::Error.
+template <class Promise, class E>
+::co2::Error hand_over_error([[maybe_unused]] Promise *const promise, E &&error) noexcept {
+    if constexpr (takes_awaited_error_v<Promise, E>) {
+        return promise->take_awaited_error(static_cast<E &&>(error));
+    } else {
+        return to_co2_error(static_cast<E &&>(error));
+    }
+}
 
 enum class await_outcome : unsigned char { none, value, error, stopped };
 
@@ -240,7 +266,8 @@ struct sender_awaitable<Sndr, Promise, std::void_t<single_sender_value_t<Sndr, a
 
     static constexpr bool stops_through_unhandled_stopped = stops_through_unhandled_stopped_v<Promise>;
 
-    static_assert(gather_signatures_t<set_error_t, completions, type_identity_t, all_co2_errors_t>::value,
+    static_assert(gather_signatures_t<set_error_t, completions, type_identity_t,
+                                      awaited_errors<Promise>::template all_reach_promise_t>::value,
                   "lexec: without exceptions, an awaited sender's errors must convert to co2::Error, as error codes do");
 
     template <class S, class P = Promise, std::enable_if_t<not std::is_void_v<P>, int> = 0,
@@ -387,7 +414,11 @@ struct sender_awaitable<Sndr, Promise, std::void_t<single_sender_value_t<Sndr, a
 
     template <class E>
     void complete_with_error(E &&e) noexcept {
-        ::new (static_cast<void *>(result)) ::co2::Error(to_co2_error(static_cast<E &&>(e)));
+        if constexpr (std::is_void_v<Promise>) {
+            ::new (static_cast<void *>(result)) ::co2::Error(to_co2_error(static_cast<E &&>(e)));
+        } else {
+            ::new (static_cast<void *>(result)) ::co2::Error(hand_over_error(promise, static_cast<E &&>(e)));
+        }
         complete(await_outcome::error);
     }
 
