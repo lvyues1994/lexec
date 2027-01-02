@@ -86,6 +86,23 @@ void complete_schedule(Rcvr &rcvr) noexcept {
     lexec::set_value(static_cast<Rcvr &&>(rcvr));
 }
 
+template <class Sch, class Env>
+using schedule_completions_in_t = completion_signatures_of_t<schedule_result_t<Sch>, Env>;
+
+// infallible-scheduler<Sch, Env>: scheduling on Sch completes with nothing but a value,
+// unless a stop can be requested in Env ([exec.sched]).
+template <class Sigs, class Env>
+inline constexpr bool is_infallible_schedule_completions_v =
+    std::is_same_v<Sigs, completion_signatures<set_value_t()>> or
+    (not is_unstoppable_token_v<stop_token_of_t<Env>> and
+     (std::is_same_v<Sigs, completion_signatures<set_value_t(), set_stopped_t()>> or
+      std::is_same_v<Sigs, completion_signatures<set_stopped_t(), set_value_t()>>));
+
+template <class Sch, class Env>
+inline constexpr bool is_infallible_scheduler_v =
+    is_scheduler_v<Sch> and
+    is_infallible_schedule_completions_v<detected_or_t<void, schedule_completions_in_t, Sch, Env>, Env>;
+
 } // namespace detail
 
 } // namespace lexec

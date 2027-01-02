@@ -111,6 +111,21 @@ TEST_CASE("scheduling on static_thread_pool allocates nothing") {
     CHECK(after == before);
 }
 
+TEST_CASE("a task_scheduler holds lexec's schedulers in place and schedules on them without allocating") {
+    auto other = lexec_test::loop_thread{};
+    auto pool = lexec::static_thread_pool{2};
+    wait_until_workers_started(pool);
+    auto const before = lexec_test::allocation_count();
+    auto const on_loop = lexec::task_scheduler{other.scheduler()};
+    auto const on_pool = lexec::task_scheduler{pool.get_scheduler()};
+    auto const copy = on_loop;
+    auto const result = lexec::sync_wait(lexec::schedule(copy) | lexec::then([]() noexcept { return 20; }) |
+                                         lexec::continues_on(on_pool) | lexec::then([](int v) noexcept { return v + 22; }));
+    auto const after = lexec_test::allocation_count();
+    CHECK(std::get<0>(*result) == 42);
+    CHECK(after == before);
+}
+
 TEST_CASE("parallel bulk on static_thread_pool allocates nothing") {
     auto pool = lexec::static_thread_pool{4};
     wait_until_workers_started(pool);

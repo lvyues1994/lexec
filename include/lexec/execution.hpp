@@ -44,4 +44,5 @@
 #include <lexec/schedulers/parallel_scheduler.hpp>
 #include <lexec/schedulers/run_loop.hpp>
 #include <lexec/schedulers/static_thread_pool.hpp>
+#include <lexec/schedulers/task_scheduler.hpp>
 #include <lexec/schedulers/trampoline_scheduler.hpp>
