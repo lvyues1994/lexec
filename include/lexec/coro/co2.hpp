@@ -2,13 +2,15 @@
 
 // The bridge between lexec and co2, the C++14 stackless coroutine library
 // (https://github.com/lvyues1994/coro). The bridge needs co2's completion channels
-// and exceptions. In a co2 coroutine:
+// and exceptions. In any co2 coroutine, such as a co2::Task:
 //
 //   CO2_AWAIT_SET(value, lexec::just(1));                 // any lexec sender
 //   CO2_AWAIT(lexec::schedule(pool.get_scheduler()));     // resumes on the pool
 //   CO2_AWAIT(lexec::coro::as_awaitable(other_sender));   // a sender from elsewhere
 //
-// and in sender code:
+// Awaited this way, a sender sees only the coroutine's co2 stop token. A promise that
+// derives from lexec::with_awaitable_senders (lexec/coro/with_awaitable_senders.hpp)
+// awaits senders in its own environment instead. In sender code:
 //
 //   lexec::sync_wait(lexec::coro::as_sender(make_task()));
 //   lexec::schedule(lexec::coro::scheduler{co2_pool});
@@ -26,6 +28,8 @@
 #include <lexec/core/sender.hpp>
 #include <lexec/detail/config.hpp>
 #include <lexec/detail/exception_ptr.hpp>
+#include <lexec/coro/as_awaitable.hpp>
+#include <lexec/coro/stop_token.hpp>
 #include <lexec/detail/meta.hpp>
 #include <lexec/stop_token.hpp>
 
@@ -49,38 +53,6 @@
 #endif
 
 namespace lexec::coro {
-
-// Compatibility with callers that use await_resume without await_completion.
-struct stopped_error : std::exception {
-    char const *what() const noexcept override { return "lexec::coro: the awaited sender completed with stopped"; }
-};
-
-template <class Fn>
-struct stop_callback;
-
-// co2's stop_token as a lexec stoppable token.
-struct stop_token {
-    template <class Fn>
-    using callback_type = coro::stop_callback<Fn>;
-
-    bool stop_requested() const noexcept { return token.stop_requested(); }
-    bool stop_possible() const noexcept { return token.stop_possible(); }
-
-    friend bool operator==(stop_token const &lhs, stop_token const &rhs) noexcept { return lhs.token == rhs.token; }
-    friend bool operator!=(stop_token const &lhs, stop_token const &rhs) noexcept { return lhs.token != rhs.token; }
-
-    ::co2::stop_token token;
-};
-
-template <class Fn>
-struct stop_callback : private ::co2::stop_callback<Fn> {
-    using callback_type = Fn;
-
-    template <class Init, std::enable_if_t<std::is_constructible_v<Fn, Init>, int> = 0>
-    explicit stop_callback(stop_token const &token_, Init &&init) noexcept(
-        std::is_nothrow_constructible_v<::co2::stop_callback<Fn>, ::co2::stop_token const &, Init>)
-        : ::co2::stop_callback<Fn>(token_.token, static_cast<Init &&>(init)) {}
-};
 
 namespace detail {
 
@@ -106,256 +78,6 @@ struct resumable_frame {
 
     ::co2::detail::FrameHeader header;
     void *owner;
-};
-
-// The awaiting coroutine's stop token, or an empty one under co2::unstoppable.
-struct awaiter_env {
-    stop_token query(get_stop_token_t) const noexcept { return *token; }
-
-    stop_token const *token;
-};
-
-template <class ValueLists>
-struct awaited_value;
-
-template <>
-struct awaited_value<type_list<>> {
-    using type = void;
-};
-
-template <>
-struct awaited_value<type_list<type_list<>>> {
-    using type = void;
-};
-
-template <class V>
-struct awaited_value<type_list<type_list<V>>> {
-    using type = std::decay_t<V>;
-};
-
-template <class V, class W, class... Vs>
-struct awaited_value<type_list<type_list<V, W, Vs...>>> {
-    using type = std::tuple<std::decay_t<V>, std::decay_t<W>, std::decay_t<Vs>...>;
-};
-
-// What co_await on the sender produces: its one value, void, or a tuple of its values.
-template <class Sndr>
-using awaited_value_t = typename awaited_value<lexec::detail::gather_signatures_t<
-    set_value_t, completion_signatures_of_t<Sndr, awaiter_env>, type_list, type_list>>::type;
-
-// co2's noexcept probe needs a complete return type even for an unevaluated ADL
-// lookup. Defer signature diagnostics until the awaiter is constructed.
-template <class Sndr, class = void>
-struct sender_awaiter {
-    template <class S>
-    explicit sender_awaiter(S &&) {
-        if constexpr (not is_sender_in_v<Sndr, awaiter_env>) {
-            static_assert(lexec::detail::dependent_false<S>,
-                          "lexec::coro: the sender's completion signatures cannot be computed "
-                          "in the awaiter's environment");
-        } else {
-            static_assert(lexec::detail::dependent_false<S>,
-                          "lexec::coro: an awaited sender must have at most one value completion signature");
-        }
-    }
-};
-
-// The awaiter whose operation this thread is starting, and where to record that the
-// operation completed during start.
-struct starting_awaiter {
-    void const *awaiter;
-    bool *completed;
-};
-
-inline thread_local starting_awaiter current_start{nullptr, nullptr};
-
-template <class Sndr>
-struct awaiter_receiver {
-    using receiver_concept = receiver_t;
-
-    template <class... Vs>
-    void set_value(Vs &&...vs) && noexcept {
-        awaiter->complete_with_value(static_cast<Vs &&>(vs)...);
-    }
-
-    template <class E>
-    void set_error(E &&error) && noexcept {
-        awaiter->complete_with_error(lexec::detail::as_exception_ptr(static_cast<E &&>(error)));
-    }
-
-    void set_stopped() && noexcept { awaiter->complete(sender_awaiter<Sndr>::outcome_kind::stopped); }
-
-    awaiter_env get_env() const noexcept { return {&awaiter->token}; }
-
-    sender_awaiter<Sndr> *awaiter;
-};
-
-// Awaits a sender in a co2 coroutine. co2 moves the awaiter into the frame, so until
-// await_suspend it holds only the sender; there, at its final address, it connects the
-// sender in the same storage, which keeps it within co2's inline awaiter slot for
-// operations such as schedule(pool).
-//
-// A sender that completes inside start, on the starting thread, does not suspend the
-// coroutine, so loops over synchronous senders stay flat. Any other completion resumes
-// the coroutine where it happens, even before start returns: co2 counts the coroutine as
-// suspended before await_suspend, so a completion on another thread resumes it at once,
-// and await_suspend then touches nothing but its own stack.
-template <class Sndr>
-struct sender_awaiter<Sndr, std::void_t<awaited_value_t<Sndr>>> {
-    using value_type = awaited_value_t<Sndr>;
-    using receiver = awaiter_receiver<Sndr>;
-    using operation = connect_result_t<Sndr, receiver>;
-
-    enum class outcome_kind : unsigned char { none, value, error, stopped };
-
-    template <class S, std::enable_if_t<std::is_constructible_v<Sndr, S>, int> = 0>
-    explicit sender_awaiter(S &&sndr) noexcept(std::is_nothrow_constructible_v<Sndr, S>) {
-        ::new (static_cast<void *>(storage)) Sndr(static_cast<S &&>(sndr));
-        holds = holding::sender;
-    }
-
-    // co2 moves an awaiter only before its first await_suspend.
-    sender_awaiter(sender_awaiter &&other) noexcept(std::is_nothrow_move_constructible_v<Sndr>) {
-        ::new (static_cast<void *>(storage)) Sndr(static_cast<Sndr &&>(other.sender()));
-        holds = holding::sender;
-    }
-
-    sender_awaiter &operator=(sender_awaiter &&) = delete;
-
-    ~sender_awaiter() {
-        if (holds == holding::sender) {
-            sender().~Sndr();
-        } else if (holds == holding::operation) {
-            op().~operation();
-        }
-        if (outcome == outcome_kind::value) {
-            if constexpr (not std::is_void_v<value_type>) {
-                value().~value_type();
-            }
-        } else if (outcome == outcome_kind::error) {
-            error().~exception_ptr();
-        }
-    }
-
-    static constexpr bool await_ready() noexcept { return false; }
-
-    template <class Promise>
-    bool await_suspend(::co2::coroutine_handle<Promise> const awaiting) {
-        waiter = awaiting;
-        token = stop_token{::co2::detail::stopTokenOf(awaiting)};
-        auto sndr = static_cast<Sndr &&>(sender());
-        sender().~Sndr();
-        holds = holding::nothing;
-        ::new (static_cast<void *>(storage)) operation(lexec::connect(static_cast<Sndr &&>(sndr), receiver{this}));
-        holds = holding::operation;
-        auto completed_inline = false;
-        auto const outer = current_start;
-        current_start = starting_awaiter{this, &completed_inline};
-        lexec::start(op());
-        current_start = outer;
-        return not completed_inline;
-    }
-
-    ::co2::Completion await_completion() noexcept {
-        if (outcome == outcome_kind::stopped) {
-            return ::co2::Completion::stopped();
-        }
-        if (outcome == outcome_kind::error) {
-            return ::co2::Completion::error(::co2::Error{static_cast<std::exception_ptr &&>(error())});
-        }
-        return ::co2::Completion::value();
-    }
-
-    value_type await_resume() {
-        switch (outcome) {
-        case outcome_kind::value:
-            if constexpr (std::is_void_v<value_type>) {
-                return;
-            } else {
-                return static_cast<value_type &&>(value());
-            }
-        case outcome_kind::error:
-            std::rethrow_exception(error());
-        case outcome_kind::stopped:
-        case outcome_kind::none:
-            break;
-        }
-        throw stopped_error{};
-    }
-
-    template <class... Vs>
-    void complete_with_value(Vs &&...vs) noexcept {
-        try {
-            if constexpr (not std::is_void_v<value_type>) {
-                ::new (static_cast<void *>(result)) value_type(static_cast<Vs &&>(vs)...);
-            }
-        } catch (...) {
-            complete_with_error(std::current_exception());
-            return;
-        }
-        complete(outcome_kind::value);
-    }
-
-    void complete_with_error(std::exception_ptr e) noexcept {
-        ::new (static_cast<void *>(result)) std::exception_ptr(static_cast<std::exception_ptr &&>(e));
-        complete(outcome_kind::error);
-    }
-
-    // After resuming, nothing here is touched: the coroutine may destroy the awaiter.
-    void complete(outcome_kind const kind) noexcept {
-        outcome = kind;
-        if (current_start.awaiter == this) {
-            *current_start.completed = true;
-            return;
-        }
-        waiter.resume();
-    }
-
-private:
-    friend receiver;
-
-    enum class holding : unsigned char { nothing, sender, operation };
-
-    Sndr &sender() noexcept { return *std::launder(reinterpret_cast<Sndr *>(storage)); }
-    operation &op() noexcept { return *std::launder(reinterpret_cast<operation *>(storage)); }
-    std::exception_ptr &error() noexcept { return *std::launder(reinterpret_cast<std::exception_ptr *>(result)); }
-
-    template <class T = value_type>
-    T &value() noexcept {
-        return *std::launder(reinterpret_cast<T *>(result));
-    }
-
-    template <class T>
-    static constexpr std::size_t size_of() noexcept {
-        if constexpr (std::is_void_v<T>) {
-            return 1;
-        } else {
-            return sizeof(T);
-        }
-    }
-
-    template <class T>
-    static constexpr std::size_t align_of() noexcept {
-        if constexpr (std::is_void_v<T>) {
-            return 1;
-        } else {
-            return alignof(T);
-        }
-    }
-
-    static constexpr std::size_t storage_size = sizeof(Sndr) > sizeof(operation) ? sizeof(Sndr) : sizeof(operation);
-    static constexpr std::size_t storage_align = alignof(Sndr) > alignof(operation) ? alignof(Sndr) : alignof(operation);
-    static constexpr std::size_t result_size =
-        size_of<value_type>() > sizeof(std::exception_ptr) ? size_of<value_type>() : sizeof(std::exception_ptr);
-    static constexpr std::size_t result_align =
-        align_of<value_type>() > alignof(std::exception_ptr) ? align_of<value_type>() : alignof(std::exception_ptr);
-
-    alignas(storage_align) unsigned char storage[storage_size];
-    ::co2::coroutine_handle<> waiter;
-    stop_token token;
-    alignas(result_align) unsigned char result[result_size];
-    outcome_kind outcome = outcome_kind::none;
-    holding holds = holding::nothing;
 };
 
 // A co2 Task run as an operation. Its final transfer resumes a handwritten frame
@@ -528,11 +250,13 @@ task_sender<T> as_sender(::co2::Task<T> task) noexcept {
     return task_sender<T>{static_cast<::co2::Task<T> &&>(task)};
 }
 
-// Awaits any sender in a co2 coroutine; lexec's own senders are awaitable directly.
+// Awaits any sender in any co2 coroutine, seeing only its co2 stop token; lexec's own
+// senders are awaitable this way directly. A promise deriving from with_awaitable_senders
+// awaits senders in its own environment instead, through lexec::as_awaitable.
 template <class Sndr, std::enable_if_t<is_sender_v<Sndr>, int> = 0>
-detail::sender_awaiter<std::decay_t<Sndr>> as_awaitable(Sndr &&sndr) noexcept(
+lexec::detail::sender_awaitable<std::decay_t<Sndr>, void> as_awaitable(Sndr &&sndr) noexcept(
     std::is_nothrow_constructible_v<std::decay_t<Sndr>, Sndr>) {
-    return detail::sender_awaiter<std::decay_t<Sndr>>{static_cast<Sndr &&>(sndr)};
+    return lexec::detail::sender_awaitable<std::decay_t<Sndr>, void>{static_cast<Sndr &&>(sndr)};
 }
 
 class scheduler;

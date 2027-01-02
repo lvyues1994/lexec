@@ -62,8 +62,8 @@ void wait_until_workers_started(lexec::static_thread_pool &pool) {
     }
 }
 
-using schedule_awaiter = lexec::coro::detail::sender_awaiter<decltype(lexec::schedule(
-    std::declval<lexec::detail::pool_scheduler>()))>;
+using schedule_awaiter =
+    lexec::detail::sender_awaitable<decltype(lexec::schedule(std::declval<lexec::detail::pool_scheduler>())), void>;
 
 static_assert(sizeof(std::exception_ptr) != sizeof(void *) or co2::detail::AwaitSlot<>::isInline<schedule_awaiter>(),
               "awaiting schedule on a pool must fit co2's inline awaiter slot");

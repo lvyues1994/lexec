@@ -36,15 +36,23 @@ struct current_thread {
     std::thread::id operator()() const noexcept { return std::this_thread::get_id(); }
 };
 
-using awaiter_for_just = lexec::coro::detail::sender_awaiter<decltype(lexec::just(1))>;
+using awaiter_for_just = lexec::detail::sender_awaitable<decltype(lexec::just(1)), void>;
 // Looking up an awaiter type must not instantiate its value storage yet.
 using alternatives = decltype(lexec::when_any(lexec::just(1), lexec::just(2.0)));
-static_assert(std::is_same_v<co2::detail::AwaiterOf<alternatives>, lexec::coro::detail::sender_awaiter<alternatives>>);
+static_assert(std::is_same_v<co2::detail::AwaiterOf<alternatives>, lexec::detail::sender_awaitable<alternatives, void>>);
 static_assert(std::is_same_v<awaiter_for_just::value_type, int>);
-static_assert(std::is_same_v<lexec::coro::detail::sender_awaiter<decltype(lexec::just())>::value_type, void>);
-static_assert(std::is_same_v<lexec::coro::detail::sender_awaiter<decltype(lexec::just(1, 2.5))>::value_type,
+static_assert(std::is_same_v<lexec::detail::sender_awaitable<decltype(lexec::just()), void>::value_type, void>);
+static_assert(std::is_same_v<lexec::detail::sender_awaitable<decltype(lexec::just(1, 2.5)), void>::value_type,
                              std::tuple<int, double>>);
 static_assert(lexec::is_stoppable_token_v<lexec::coro::stop_token>);
+
+// co2 finds the bridge's awaiter for a lexec sender, but lexec::as_awaitable awaits the
+// sender in the promise's environment instead.
+struct env_promise {
+    lexec::env<> get_env() const noexcept { return {}; }
+};
+static_assert(std::is_same_v<decltype(lexec::as_awaitable(lexec::just(1), std::declval<env_promise &>())),
+                             lexec::detail::sender_awaitable<decltype(lexec::just(1)), env_promise>>);
 static_assert(lexec::is_scheduler_v<lexec::coro::scheduler>);
 static_assert(std::is_same_v<lexec::completion_signatures_of_t<lexec::coro::task_sender<int>>,
                              completion_signatures<set_value_t(int), set_error_t(std::exception_ptr), set_stopped_t()>>);

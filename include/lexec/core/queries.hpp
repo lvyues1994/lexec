@@ -84,6 +84,9 @@ struct get_allocator_t : detail::required_query<get_allocator_t> {};
 struct get_delegation_scheduler_t : detail::required_query<get_delegation_scheduler_t> {};
 // The scheduler an operation started with this environment is, or was, started on.
 struct get_start_scheduler_t : detail::required_query<get_start_scheduler_t> {};
+// How a sender's attributes ask that it be adapted before it is awaited: as_awaitable
+// awaits adaptor(sndr) in its place ([exec.get.await.adapt]).
+struct get_await_completion_adaptor_t : detail::required_query<get_await_completion_adaptor_t> {};
 
 struct get_scheduler_t;
 struct get_domain_t;
@@ -218,6 +221,7 @@ inline constexpr get_allocator_t get_allocator{};
 inline constexpr get_scheduler_t get_scheduler{};
 inline constexpr get_delegation_scheduler_t get_delegation_scheduler{};
 inline constexpr get_start_scheduler_t get_start_scheduler{};
+inline constexpr get_await_completion_adaptor_t get_await_completion_adaptor{};
 inline constexpr get_forward_progress_guarantee_t get_forward_progress_guarantee{};
 
 template <class Tag>
