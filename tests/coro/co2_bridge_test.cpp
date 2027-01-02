@@ -54,6 +54,8 @@ struct env_promise {
 static_assert(std::is_same_v<decltype(lexec::as_awaitable(lexec::just(1), std::declval<env_promise &>())),
                              lexec::detail::sender_awaitable<decltype(lexec::just(1)), env_promise>>);
 static_assert(lexec::is_scheduler_v<lexec::coro::scheduler>);
+static_assert(lexec::detail::is_infallible_scheduler_v<lexec::coro::scheduler, lexec::env<>>);
+static_assert(lexec::is_dependent_sender_v<decltype(lexec::schedule(std::declval<lexec::coro::scheduler>()))>);
 static_assert(std::is_same_v<lexec::completion_signatures_of_t<lexec::coro::task_sender<int>>,
                              completion_signatures<set_value_t(int), set_error_t(std::exception_ptr), set_stopped_t()>>);
 
@@ -535,9 +537,17 @@ TEST_CASE("a co2 scheduler is a lexec scheduler") {
     auto executor = co2::ManualExecutor{};
     auto log = lexec_test::completion_log{};
     auto op = lexec::connect(lexec::schedule(lexec::coro::scheduler{executor}),
-                             lexec_test::checked_receiver<set_value_t(), set_stopped_t()>{&log});
+                             lexec_test::checked_receiver<set_value_t()>{&log});
     lexec::start(op);
     CHECK(log.value_count == 0);
     CHECK(executor.runOne());
     CHECK(log.value_count == 1);
+}
+
+TEST_CASE("a task_scheduler can hold a co2 scheduler") {
+    auto pool = co2::ThreadPool{2};
+    auto const sch = lexec::task_scheduler{lexec::coro::scheduler{pool}};
+    CHECK(sch == lexec::coro::scheduler{pool});
+    auto const on_pool = lexec::sync_wait(lexec::schedule(sch) | lexec::then([&pool] { return pool.isWorkerThread(); }));
+    CHECK(std::get<0>(*on_pool));
 }

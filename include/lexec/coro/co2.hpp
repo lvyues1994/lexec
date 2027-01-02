@@ -276,13 +276,7 @@ struct schedule_operation {
     void start() & noexcept { target->schedule(frame.handle()); }
 
 private:
-    static void run(schedule_operation &self) noexcept {
-        if (lexec::get_stop_token(lexec::get_env(self.rcvr)).stop_requested()) {
-            lexec::set_stopped(static_cast<Rcvr &&>(self.rcvr));
-        } else {
-            lexec::set_value(static_cast<Rcvr &&>(self.rcvr));
-        }
-    }
+    static void run(schedule_operation &self) noexcept { lexec::detail::complete_schedule(self.rcvr); }
 
     ::co2::Scheduler *target;
     Rcvr rcvr;
@@ -296,9 +290,13 @@ struct schedule_attrs {
     ::co2::Scheduler *target;
 };
 
+// Scheduling on a co2 scheduler cannot fail, as on a run_loop (LWG 4476), so a task can start
+// on one.
 struct schedule_sender {
     using sender_concept = sender_t;
-    using completion_signatures = lexec::completion_signatures<set_value_t(), set_stopped_t()>;
+
+    template <class Self, class... Env>
+    static auto get_completion_signatures() -> lexec::detail::infallible_schedule_completions_t<Env...>;
 
     template <class Rcvr>
     schedule_operation<Rcvr> connect(Rcvr rcvr) const noexcept(std::is_nothrow_move_constructible_v<Rcvr>) {
