@@ -29,7 +29,14 @@ struct trampoline_scheduler;
 namespace detail {
 
 template <class Sch>
+struct unstoppable_scheduler;
+
+template <class Sch>
 inline constexpr bool same_thread_scheduler_v = is_one_of_v<Sch, inline_scheduler, trampoline_scheduler>;
+
+// Hiding the stop token from a schedule operation does not move it off the thread.
+template <class Sch>
+inline constexpr bool same_thread_scheduler_v<unstoppable_scheduler<Sch>> = same_thread_scheduler_v<Sch>;
 
 // SCHED-ATTRS: attributes of a sender that completes on Sch. The completion scheduler
 // is answered with or without the receiver's environment, so that joined behind these

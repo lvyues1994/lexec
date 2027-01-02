@@ -32,6 +32,9 @@ struct inline_sender {
     }
 
     constexpr inline_attrs<set_value_t> get_env() const noexcept { return {}; }
+
+    // Completes where it is started, so affine leaves it unchanged ([exec.affine]).
+    constexpr inline_sender affine() const noexcept { return {}; }
 };
 
 } // namespace detail

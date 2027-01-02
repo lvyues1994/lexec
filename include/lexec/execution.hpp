@@ -20,6 +20,7 @@
 #include <lexec/framework/basic_sender.hpp>
 #include <lexec/framework/sender_adaptor_closure.hpp>
 
+#include <lexec/algorithms/affine.hpp>
 #include <lexec/algorithms/associate.hpp>
 #include <lexec/algorithms/bulk.hpp>
 #include <lexec/algorithms/continues_on.hpp>

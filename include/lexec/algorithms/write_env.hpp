@@ -47,6 +47,16 @@ struct write_env_impls : default_impls {
             }
         });
     }
+
+    // Writing an environment does not move the child, so the sender completes where it is
+    // started when the child does, unless a written start scheduler moves that place.
+    template <class Sndr, std::enable_if_t<not has_query_v<data_of_t<Sndr> const &, get_start_scheduler_t>, int> = 0>
+    static constexpr auto affine(Sndr &&sndr)
+        -> decltype(data_adaptor<write_env_t>{}(detail::get<0>(std::declval<Sndr>().children).affine(),
+                                                std::declval<Sndr>().data)) {
+        return data_adaptor<write_env_t>{}(detail::get<0>(static_cast<Sndr &&>(sndr).children).affine(),
+                                           static_cast<Sndr &&>(sndr).data);
+    }
 };
 
 template <>
