@@ -256,6 +256,57 @@ auto throwing_task() CO2_BEG(co2::Task<int>, ()) {
 }
 CO2_END
 
+struct get_answer_t {
+    template <class Env>
+    auto operator()(Env const &env) const noexcept -> decltype(env.query(std::declval<get_answer_t>())) {
+        return env.query(*this);
+    }
+
+    static constexpr bool query(lexec::forwarding_query_t) noexcept { return true; }
+};
+
+inline constexpr get_answer_t get_answer{};
+
+// Produces 5 without suspending, after reading the answer from the awaiting promise's
+// environment.
+struct env_reading_awaiter {
+    bool await_ready() const noexcept { return false; }
+
+    template <class Promise>
+    bool await_suspend(co2::coroutine_handle<Promise> const awaiting) const noexcept {
+        *answer = get_answer(awaiting.promise().get_env());
+        return false;
+    }
+
+    int await_resume() const noexcept { return 5; }
+
+    int *answer;
+};
+
+// An awaiter written for the standard, which reports a stop through unhandled_stopped().
+struct standard_stopping_awaiter {
+    bool await_ready() const noexcept { return false; }
+
+    template <class Promise>
+    co2::coroutine_handle<> await_suspend(co2::coroutine_handle<Promise> const awaiting) const noexcept {
+        return awaiting.promise().unhandled_stopped();
+    }
+
+    void await_resume() const noexcept {}
+};
+
+static_assert(std::is_same_v<lexec::completion_signatures_of_t<decltype(lexec::coro::as_sender(co2::just_stopped()))>,
+                             completion_signatures<set_value_t(), set_error_t(std::exception_ptr), set_stopped_t()>>);
+static_assert(std::is_same_v<lexec::completion_signatures_of_t<lexec::coro::awaitable_sender<env_reading_awaiter>>,
+                             completion_signatures<set_value_t(int), set_error_t(std::exception_ptr), set_stopped_t()>>);
+static_assert(not lexec::coro::detail::is_sender_awaitable_by_co2_v<decltype(lexec::just(1))>);
+
+auto hop_through_sender(co2::Scheduler &sch) CO2_BEG(co2::Task<int>, (sch)) {
+    CO2_AWAIT(lexec::coro::as_sender(co2::scheduleOn(sch)));
+    CO2_RETURN(1);
+}
+CO2_END
+
 } // namespace
 
 TEST_CASE("a co2 coroutine awaits a lexec sender's value") {
@@ -550,4 +601,44 @@ TEST_CASE("a task_scheduler can hold a co2 scheduler") {
     CHECK(sch == lexec::coro::scheduler{pool});
     auto const on_pool = lexec::sync_wait(lexec::schedule(sch) | lexec::then([&pool] { return pool.isWorkerThread(); }));
     CHECK(std::get<0>(*on_pool));
+}
+
+TEST_CASE("any co2 awaitable runs as a sender") {
+    auto pool = co2::ThreadPool{2};
+    auto const on_pool = lexec::sync_wait(lexec::coro::as_sender(co2::scheduleOn(pool)) |
+                                          lexec::then([&pool] { return pool.isWorkerThread(); }));
+    REQUIRE(on_pool.has_value());
+    CHECK(std::get<0>(*on_pool));
+    auto answer = 0;
+    auto const five = lexec::sync_wait(lexec::coro::as_sender(env_reading_awaiter{&answer}) |
+                                       lexec::write_env(lexec::prop{get_answer, 42}));
+    REQUIRE(five.has_value());
+    CHECK(std::get<0>(*five) == 5);
+    CHECK(answer == 42);
+}
+
+TEST_CASE("a co2 awaitable's error or stop completes the receiver that way") {
+    CHECK_THROWS_AS(lexec::sync_wait(lexec::coro::as_sender(co2::just_error(std::make_error_code(std::errc::timed_out)))),
+                    std::system_error);
+    CHECK_FALSE(lexec::sync_wait(lexec::coro::as_sender(co2::just_stopped())).has_value());
+    CHECK_FALSE(lexec::sync_wait(lexec::coro::as_sender(standard_stopping_awaiter{})).has_value());
+}
+
+TEST_CASE("a co2 awaitable run as a sender sees the receiver's stop requests") {
+    auto source = lexec::inplace_stop_source{};
+    source.request_stop();
+    auto const result = lexec::sync_wait(lexec::coro::as_sender(co2::stopIfRequested()) |
+                                         lexec::write_env(lexec::prop{lexec::get_stop_token, source.get_token()}));
+    CHECK_FALSE(result.has_value());
+    auto const unstopped = lexec::sync_wait(lexec::coro::as_sender(co2::stopIfRequested()));
+    CHECK(unstopped.has_value());
+}
+
+TEST_CASE("an awaitable run as a sender is itself awaitable in a co2 coroutine") {
+    auto pool = co2::ThreadPool{2};
+    CHECK(co2::syncWait(hop_through_sender(pool)) == 1);
+}
+
+TEST_CASE("a lexec awaitable run as a sender reports its stop to the receiver") {
+    CHECK_FALSE(lexec::sync_wait(lexec::coro::as_sender(lexec::coro::as_awaitable(lexec::just_stopped()))).has_value());
 }
